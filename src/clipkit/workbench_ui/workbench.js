@@ -37,7 +37,11 @@ let submitting = false;
 let current;
 let clipId = null;
 const clipRows = new Map();
-const runHistory = createRunHistory((run) => renderResults(run ?? current, Boolean(run)), runStatus);
+const trimEditor = new TrimEditor({link, aiPlayer: player, aiResults: $("result")});
+const runHistory = createRunHistory((run) => {
+  trimEditor.monitor("ai");
+  renderResults(run ?? current, Boolean(run));
+}, runStatus);
 
 function previewClip(clip) {
   if (clip && clip.id !== clipId) {
@@ -54,7 +58,7 @@ function previewClip(clip) {
   }
 }
 
-function renderClips(clips) {
+function renderClips(clips, sourceId) {
   const list = $("result");
   const ids = new Set(clips.map((clip) => clip.id));
   for (const [id, {row}] of clipRows) {
@@ -72,22 +76,36 @@ function renderClips(clips) {
     button.className = "clip-title clip-preview";
     button.textContent = clip.title;
     button.setAttribute("aria-label", `预览：${clip.title}`);
-    button.addEventListener("click", () => previewClip(clip));
+    button.addEventListener("click", () => {
+      trimEditor.monitor("ai");
+      previewClip(clip);
+    });
     const detail = document.createElement("small");
     const {start, end} = clip.source_range;
     detail.textContent = `自检通过 · ${Number(clip.duration_seconds).toFixed(1)} 秒 · 原片 ${start}–${end} 秒`;
     info.append(button, detail);
+    const actions = document.createElement("div");
+    actions.className = "clip-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "link-button";
+    edit.dataset.trimAi = clip.id;
+    edit.textContent = "从 AI 区间开剪";
+    edit.setAttribute("aria-label", `从 AI 区间开剪：${clip.title}`);
+    edit.addEventListener("click", () => trimEditor.openAiRange(clip, clip.source_id ?? sourceId));
     const download = document.createElement("a");
     download.className = "download";
     download.textContent = "保存 MP4";
     download.href = clip.download_url;
     download.setAttribute("aria-label", `保存 MP4：${clip.title}`);
-    row.append(info, download);
+    actions.append(edit, download);
+    row.append(info, actions);
     list.append(row);
     clipRows.set(clip.id, {row, button});
   }
   list.hidden = clips.length === 0;
   previewClip(clips.find((clip) => clip.id === clipId) ?? clips[0]);
+  trimEditor.updateControls();
 }
 
 function isActive(run) {
@@ -112,6 +130,7 @@ function syncForm() {
   fillFixture.disabled = locked || !fixtureLink;
   start.disabled = locked || !connectionReady;
   start.textContent = active ? "正在处理" : "一键剪";
+  trimEditor.sync(current, connectionReady && !submitting);
 }
 
 function showError(message) {
@@ -160,7 +179,7 @@ function renderResults(run, historical = false) {
   $("result-message").hidden = !run?.message && clips.length > 0;
   $("result-message").textContent = run?.message || (run ? "通过自检后显示成片。" : "暂无成片。");
   $("result-message").classList.toggle("error", run?.status === "incomplete");
-  renderClips(clips);
+  renderClips(clips, run?.source_id);
 }
 
 let requestVersion = 0;

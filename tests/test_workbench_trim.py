@@ -1,0 +1,360 @@
+"""Offline trim acceptance through the local HTTP surface and real media."""
+
+import json
+import struct
+import subprocess
+import time
+
+import pytest
+
+from clipkit.workbench import Workbench
+from clipkit.workbench_fixtures import FIXTURE_LINK, FixtureAsr, FixtureChat, FixtureSource, fixture_select
+from test_workbench import current, ffmpeg_available, finished, request, running, start
+
+
+def post(port, path, payload, *, headers=None):
+    return request(
+        port, "POST", path, body=json.dumps(payload),
+        headers={"Content-Type": "application/json", **(headers or {})},
+    )
+
+
+def wait_for(port, path, key, *pending_states):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        status, _, body = request(port, "GET", path)
+        assert status == 200, body
+        item = json.loads(body)[key]
+        if item["status"] not in pending_states:
+            return item
+        time.sleep(0.02)
+    pytest.fail(f"剪辑台操作未结束：{item}")
+
+
+def prepare_original(port):
+    status, _, body = post(port, "/api/source", {"link": FIXTURE_LINK})
+    assert status == 202, body
+    submitted = json.loads(body)["source"]
+    source = wait_for(port, f"/api/source/{submitted['id']}", "source", "queued", "preparing")
+    assert source["status"] == "ready", source
+    return source
+
+
+def test_original_is_seekable_without_ai_or_subtitle_preparation(tmp_path, ffmpeg_available):
+    events = []
+
+    class ObservedAsr(FixtureAsr):
+        def transcribe(self, *args, **kwargs):
+            events.append("transcribe")
+            return super().transcribe(*args, **kwargs)
+
+    class ObservedChat(FixtureChat):
+        def complete_json(self, system, user):
+            events.append(json.loads(user)["task"])
+            return super().complete_json(system, user)
+
+    workbench = Workbench(tmp_path / "runs", source=FixtureSource(), asr=ObservedAsr(),
+                          llm=ObservedChat(), select=lambda _: events.append("select"))
+    with running(workbench) as port:
+        source = prepare_original(port)
+        assert current(port) is None
+        assert source["duration_seconds"] == 18
+        url = source["preview_url"]
+        status, headers, data = request(port, "HEAD", url)
+        assert status == 200 and not data
+        assert headers["Accept-Ranges"] == "bytes"
+        assert headers.get_content_type() == "video/mp4"
+        status, headers, data = request(port, "GET", url, headers={"Range": "bytes=0-31"})
+        assert status == 206 and len(data) == 32
+        assert headers["Content-Range"].startswith("bytes 0-31/")
+        assert request(port, "GET", url, headers={"Origin": "https://foreign.invalid"})[0] == 403
+    assert events == []
+
+
+def export_range(port, source_id, start, end):
+    status, _, body = post(port, "/api/trim", {
+        "source_id": source_id, "source_range": {"start": start, "end": end},
+    })
+    assert status == 202, body.decode()
+    edit = json.loads(body)["edit"]
+    return wait_for(port, f"/api/trim/{edit['id']}", "edit", "queued", "running")
+
+
+class MarkedSource(FixtureSource):
+    """At 7s both color and the retained audio pitch change."""
+
+    def acquire(self, source, destination):
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-f", "lavfi", "-i", "color=red:s=640x360:r=24:d=7",
+            "-f", "lavfi", "-i", "sine=440:d=7",
+            "-f", "lavfi", "-i", "color=blue:s=640x360:r=24:d=11",
+            "-f", "lavfi", "-i", "sine=880:d=11",
+            "-filter_complex", "[0:v][1:a][2:v][3:a]concat=n=2:v=1:a=1[v][a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", str(destination),
+        ], check=True, capture_output=True)
+
+
+def ffmpeg_read(path, position, *args):
+    return subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-ss", str(position), "-i", str(path),
+        *args, "-",
+    ], check=True, capture_output=True).stdout
+
+
+def frame_at(path, position):
+    frame = ffmpeg_read(path, position, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24")
+    assert len(frame) == 640 * 360 * 3
+    return frame
+
+
+def audio_pitch_at(path, position):
+    pcm = ffmpeg_read(path, position, "-vn", "-t", "0.2", "-ac", "1", "-f", "s16le")
+    samples = [value for value, in struct.iter_unpack("<h", pcm)]
+    assert len(samples) == 8820
+    return sum(a <= 0 < b for a, b in zip(samples, samples[1:])) / 0.2
+
+
+def bright_rows(frame, top, bottom):
+    return sum(
+        1 for offset in range(top * 640 * 3, bottom * 640 * 3, 3)
+        if min(frame[offset:offset + 3]) > 190
+    )
+
+
+def test_original_only_exports_the_trimmed_audio_video_and_two_rebased_subtitles(
+    tmp_path, ffmpeg_available,
+):
+    def no_selection(_):
+        pytest.fail("manual export may not invoke selection")
+
+    class TranslationOnly(FixtureChat):
+        def complete_json(self, system, user):
+            assert json.loads(user)["task"] in {"glossary", "translate"}
+            return super().complete_json(system, user)
+
+    workbench = Workbench(tmp_path / "runs", source=MarkedSource(), asr=FixtureAsr(),
+                          llm=TranslationOnly(), select=no_selection)
+    with running(workbench) as port:
+        source = prepare_original(port)
+        before = request(port, "GET", source["preview_url"])[2]
+        edit = export_range(port, source["id"], 6.4, 12.8)
+        assert edit["status"] == "completed", edit
+        assert edit["source_id"] == source["id"]
+        assert edit["source_range"] == {"start": 6.4, "end": 12.8}
+        assert edit["preview_url"] != source["preview_url"]
+        status, headers, saved = request(port, "GET", edit["download_url"])
+        assert status == 200 and headers["Content-Disposition"].startswith("attachment;")
+        assert request(port, "GET", edit["preview_url"])[2] == saved
+        assert request(port, "GET", source["preview_url"])[2] == before
+        assert current(port) is None
+
+    output = tmp_path / "saved.mp4"
+    output.write_bytes(saved)
+    info = json.loads(subprocess.run([
+        "ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(output),
+    ], check=True, capture_output=True).stdout)
+    assert {stream["codec_name"] for stream in info["streams"]} == {"h264", "aac"}
+    assert float(info["format"]["duration"]) == pytest.approx(6.4, abs=0.06)
+    before_cue = frame_at(output, 0.2)
+    during_cue = frame_at(output, 1.1)
+    # Relative to 6.4s the first retained cue (6.8s) appears at 0.4s, and
+    # the red+440Hz to blue+880Hz transition (7s) appears at 0.6s.
+    assert before_cue[0] > 200 and before_cue[2] < 20
+    assert during_cue[0] < 20 and during_cue[2] > 200
+    assert audio_pitch_at(output, 0.2) == pytest.approx(440, abs=10)
+    assert audio_pitch_at(output, 1.1) == pytest.approx(880, abs=10)
+    assert bright_rows(before_cue, 310, 360) == 0
+    assert bright_rows(during_cue, 310, 328) > 10  # Japanese line
+    assert bright_rows(during_cue, 333, 355) > 10  # Chinese line
+    assert bright_rows(frame_at(output, 3.3), 310, 360) == 0  # between cues
+
+
+def test_ai_range_reopens_the_original_and_reuses_subtitles_without_overwriting_clips(
+    tmp_path, ffmpeg_available,
+):
+    calls = []
+
+    class OnceAsr(FixtureAsr):
+        def transcribe(self, *args, **kwargs):
+            calls.append("asr")
+            return super().transcribe(*args, **kwargs)
+
+    class OnceChat(FixtureChat):
+        def complete_json(self, system, user):
+            calls.append(json.loads(user)["task"])
+            return super().complete_json(system, user)
+
+    def select(job):
+        calls.append("select")
+        fixture_select(job)
+
+    workbench = Workbench(tmp_path / "runs", source=MarkedSource(), asr=OnceAsr(),
+                          llm=OnceChat(), select=select)
+    with running(workbench) as port:
+        assert start(port, FIXTURE_LINK)[0] == 202
+        original_run = finished(port)
+        ai, = original_run["clips"]
+        assert ai["source_id"] == original_run["source_id"]
+        assert ai["source_range"] == {"start": 3, "end": 15}
+        source = wait_for(port, f"/api/source/{ai['source_id']}", "source")
+        assert source["status"] == "ready" and source["duration_seconds"] == 18
+        assert source["preview_url"] != ai["preview_url"]
+        source_before = request(port, "GET", source["preview_url"])[2]
+        ai_before = request(port, "GET", ai["preview_url"])[2]
+        calls_before = calls.copy()
+
+        first = export_range(port, source["id"], **ai["source_range"])
+        assert first["status"] == "completed", first
+        first_before = request(port, "GET", first["preview_url"])[2]
+        second = export_range(port, source["id"], 1, 11.75)
+        assert second["status"] == "completed", second
+        assert second["source_range"] == {"start": 1, "end": 11.75}
+        assert len({first["preview_url"], second["preview_url"], ai["preview_url"]}) == 3
+        assert calls == calls_before  # Cue data was already paid for on this original.
+        assert current(port) == original_run
+        assert request(port, "GET", source["preview_url"])[2] == source_before
+        assert request(port, "GET", ai["preview_url"])[2] == ai_before
+        assert request(port, "GET", first["preview_url"])[2] == first_before
+        output = tmp_path / "edited-ai.mp4"
+        output.write_bytes(request(port, "GET", second["download_url"])[2])
+
+    # The original change at 7s now happens at 6s, not AI-relative 4s.
+    assert audio_pitch_at(output, 5.2) == pytest.approx(440, abs=10)
+    assert audio_pitch_at(output, 6.2) == pytest.approx(880, abs=10)
+    assert bright_rows(frame_at(output, 2.0), 310, 360) == 0  # Before 3.4s cue.
+    assert bright_rows(frame_at(output, 2.8), 310, 360) > 10
+
+
+def test_manual_export_only_translates_missing_cues_and_respects_cumulative_budget(
+    tmp_path, ffmpeg_available, monkeypatch,
+):
+    monkeypatch.delenv("CLIPKIT_ALLOW_OVER_80", raising=False)
+    sent = []
+
+    class MeteredChat(FixtureChat):
+        def complete_json(self, system, user):
+            payload = json.loads(user)
+            result, _ = super().complete_json(system, user)
+            sent.append([line["text"] for line in payload.get("lines", [])])
+            # $0.10 for the glossary and $1.20 per distinct translation request.
+            return result, {"prompt_tokens": 1200 if payload["task"] == "translate" else 100}
+
+    workbench = Workbench(tmp_path / "runs", source=FixtureSource(), asr=FixtureAsr(),
+                          llm=MeteredChat(), select=lambda _: pytest.fail("unexpected select"),
+                          llm_price_per_1m_input_usd=1000)
+    with running(workbench) as port:
+        source = prepare_original(port)
+        assert export_range(port, source["id"], 3, 6)["status"] == "completed"
+        assert export_range(port, source["id"], 3, 9.5)["status"] == "completed"
+        assert sent == [[], ["あれ、何か光ってる。"], ["もう少し近づいてみよう。"]]
+        denied = export_range(port, source["id"], 3, 12.8)
+        assert denied["status"] == "failed" and "80%" in denied["message"]
+        assert denied["preview_url"] is None and denied["download_url"] is None
+        assert export_range(port, source["id"], 4, 9.2)["status"] == "completed"
+        assert len(sent) == 3
+
+
+def test_invalid_or_silent_ranges_cannot_publish_an_edit(tmp_path, ffmpeg_available):
+    class NoTranslation(FixtureChat):
+        def complete_json(self, *args):
+            pytest.fail("invalid or silent range may not invoke the language model")
+
+    workbench = Workbench(tmp_path / "runs", source=FixtureSource(), asr=FixtureAsr(),
+                          llm=NoTranslation(), select=lambda _: pytest.fail("unexpected select"))
+    with running(workbench) as port:
+        assert post(port, "/api/source", {"link": "file:///original.mp4"})[0] == 400
+        source = prepare_original(port)
+        interval = {"start": 3, "end": 6}
+        body = {"source_id": source["id"], "source_range": interval}
+        assert post(port, "/api/trim", body, headers={"Origin": "https://foreign.invalid"})[0] == 403
+        assert post(port, "/api/trim", {**body, "source_id": "f" * 32})[0] == 404
+        for invalid in (
+            None, [], {"start": 3}, {"start": -1, "end": 3}, {"start": 3, "end": 3},
+            {"start": 8, "end": 6}, {"start": 3, "end": 18.001}, {"start": True, "end": 3},
+            {"start": 3, "end": "6"}, {"start": 3, "end": float("inf")},
+            {"start": float("nan"), "end": 6}, {"start": 3, "end": 3.0001},
+        ):
+            assert post(port, "/api/trim", {**body, "source_range": invalid})[0] == 400, invalid
+        silent = export_range(port, source["id"], 0, 2)
+        assert silent["status"] == "failed" and "没有日语台词" in silent["message"]
+        assert silent["preview_url"] is None and silent["download_url"] is None
+
+
+def test_a_replaced_original_is_neither_previewable_nor_exportable(tmp_path, ffmpeg_available):
+    class ReplaceableSource(FixtureSource):
+        def acquire(self, source, destination):
+            super().acquire(source, destination)
+            self.recording = destination
+
+    adapter = ReplaceableSource()
+    workbench = Workbench(tmp_path / "runs", source=adapter, asr=FixtureAsr(), llm=FixtureChat(),
+                          select=lambda _: pytest.fail("unexpected select"))
+    with running(workbench) as port:
+        source = prepare_original(port)
+        adapter.recording.rename(adapter.recording.with_name("old.mp4"))
+        adapter.recording.write_bytes(b"other bytes")
+        assert request(port, "GET", source["preview_url"])[0] == 404
+        assert request(port, "GET", f"/api/source/{source['id']}")[0] == 404
+        assert post(port, "/api/trim", {
+            "source_id": source["id"], "source_range": {"start": 3, "end": 6},
+        })[0] == 404
+
+
+def test_trim_uses_video_bounds_when_the_audio_track_ends_first(tmp_path, ffmpeg_available):
+    class ShorterAudioSource(FixtureSource):
+        def acquire(self, source, destination):
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=18",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=15",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", str(destination),
+            ], check=True, capture_output=True)
+
+    workbench = Workbench(tmp_path / "runs", source=ShorterAudioSource(), asr=FixtureAsr(),
+                          llm=FixtureChat(), select=lambda _: pytest.fail("unexpected select"))
+    with running(workbench) as port:
+        source = prepare_original(port)
+        result = export_range(port, source["id"], 11.8, 16.5)
+        assert result["status"] == "completed", result
+        assert result["source_range"] == {"start": 11.8, "end": 16.5}
+        assert result["duration_seconds"] == pytest.approx(4.7, abs=0.06)
+
+
+def test_a_historical_ai_clip_can_edit_its_own_original_after_restart(tmp_path, ffmpeg_available):
+    runs = tmp_path / "runs"
+    initial = Workbench(runs, source=FixtureSource(), asr=FixtureAsr(),
+                        llm=FixtureChat(), select=fixture_select)
+    with running(initial) as port:
+        assert start(port, FIXTURE_LINK)[0] == 202
+        older = finished(port)
+        original_ai, = older["clips"]
+        ai_before = request(port, "GET", original_ai["preview_url"])[2]
+        assert start(port, FIXTURE_LINK)[0] == 202
+        latest = finished(port)
+
+    class OfflineReplaySource(FixtureSource):
+        def acquire(self, *args):
+            pytest.fail("editing a restored AI result must use the original that was already acquired")
+
+    class OfflineReplayChat(FixtureChat):
+        def complete_json(self, *args):
+            pytest.fail("the restored source already has these translations")
+
+    workbench = Workbench(runs, source=OfflineReplaySource(), asr=FixtureAsr(),
+                          llm=OfflineReplayChat(), select=lambda _: pytest.fail("unexpected select"))
+    with running(workbench) as port:
+        assert current(port) == latest
+        status, _, body = request(port, "GET", f"/api/runs/{older['id']}")
+        assert status == 200
+        historical = json.loads(body)["run"]
+        source = wait_for(port, f"/api/source/{historical['source_id']}", "source")
+        assert source["duration_seconds"] == 18
+        assert source["id"] != latest["source_id"]
+        assert request(port, "HEAD", source["preview_url"])[0] == 200
+        edit = export_range(port, source["id"], 4, 12.8)
+        assert edit["status"] == "completed", edit
+        assert edit["preview_url"] != original_ai["preview_url"]
+        assert request(port, "GET", original_ai["preview_url"])[2] == ai_before
+        assert current(port) == latest
