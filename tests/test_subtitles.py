@@ -141,6 +141,54 @@ def test_subtitles_splits_long_lines_and_reports_cps(
             assert all(len(line) <= 16 for line in event["lines"])
 
 
+def test_subtitles_use_clip_relative_times(run_cli, transcribed_job):
+    translation = {
+        "schema_version": 1,
+        "start": 100.0,
+        "end": 110.0,
+        "lines": [
+            {
+                "index": 0,
+                "start": 100.2,
+                "end": 100.96,
+                "ja": "あんこちゃん。",
+                "zh": "安子酱。",
+            },
+            {
+                "index": 1,
+                "start": 100.96,
+                "end": 109.5,
+                "ja": "この人知ってる？",
+                "zh": "你认识这个人吗？",
+            },
+        ],
+    }
+    translation_path = (
+        transcribed_job / "artifacts" / "translate" / "manual" / "translation.json"
+    )
+    write_json(translation_path, translation)
+    relative = translation_path.relative_to(transcribed_job).as_posix()
+
+    result = run_cli(
+        "subtitles", transcribed_job, "--translation", relative, "--json"
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["cps_violation_count"] == 0
+
+    events = _parse_srt(
+        (transcribed_job / payload["files"]["ja_srt"]).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert events[0]["start"] == pytest.approx(0.2, abs=0.001)
+    # 7 字按 9 字/秒需要 0.78 秒，允许轻微压到下一句开头补足。
+    assert events[0]["end"] == pytest.approx(0.978, abs=0.002)
+    assert events[1]["start"] == pytest.approx(0.96, abs=0.001)
+    assert events[1]["end"] == pytest.approx(9.5, abs=0.001)
+
+
 def test_subtitles_rerun_reuses_files(run_cli, translated_job):
     first = run_cli("subtitles", translated_job, "--json")
     assert first.returncode == 0, first.stderr

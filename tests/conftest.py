@@ -111,7 +111,7 @@ def partly_silent_video(tmp_path):
             "-i",
             "sine=frequency=440:duration=20",
             "-af",
-            "volume=enable='between(t,10,20)':volume=0",
+            "volume=enable='between(t,9,20)':volume=0",
             "-c:v",
             "libx264",
             "-pix_fmt",

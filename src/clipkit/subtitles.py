@@ -17,6 +17,9 @@ from .jobio import (
 
 SUBTITLES_DIR = "artifacts/subtitles"
 SCHEMA_VERSION = 1
+CACHE_VERSION = 2
+# 字幕时间轴一律相对成片起点；短句允许最多 0.1 秒显示余量（轻微压到下一句开头）。
+OVERLAP_GRACE_SECONDS = 0.1
 DEFAULT_MAX_CHARS = 16
 DEFAULT_MAX_LINES = 2
 DEFAULT_MAX_CPS = 9.0
@@ -88,6 +91,7 @@ def build_subtitles(
     }
     step_fingerprint = fingerprint(
         {
+            "cache_version": CACHE_VERSION,
             "translation": hashlib.sha256(translation_bytes).hexdigest(),
             "start": start,
             "end": end,
@@ -203,9 +207,10 @@ def _build_events(
     violations: list[dict],
 ) -> list[dict]:
     events = []
+    clip_duration = clip_end - clip_start
     for line in lines:
-        start = max(clip_start, float(line["start"]))
-        end = min(clip_end, float(line["end"]))
+        start = max(clip_start, float(line["start"])) - clip_start
+        end = min(clip_end, float(line["end"])) - clip_start
         if end <= start:
             continue
         chunks = _split_display(
@@ -241,15 +246,15 @@ def _build_events(
 
     for index, event in enumerate(events):
         max_end = (
-            events[index + 1]["start"] - 0.03
+            events[index + 1]["start"] + OVERLAP_GRACE_SECONDS
             if index + 1 < len(events)
-            else clip_end
+            else clip_duration
         )
         needed_end = event["start"] + event["chars"] / limits["max_cps"]
         target_end = max(event["end"], min(needed_end, max_end))
         event["end"] = round(target_end, 3)
-        duration = max(0.001, event["end"] - event["start"])
-        event["cps"] = round(event["chars"] / duration, 2)
+        event_duration = max(0.001, event["end"] - event["start"])
+        event["cps"] = round(event["chars"] / event_duration, 2)
         if event["cps"] > limits["max_cps"] + 0.01:
             violations.append(
                 {
