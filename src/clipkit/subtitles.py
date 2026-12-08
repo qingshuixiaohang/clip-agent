@@ -1,4 +1,5 @@
 import hashlib
+import math
 import time
 from pathlib import Path
 
@@ -17,12 +18,13 @@ from .jobio import (
 
 SUBTITLES_DIR = "artifacts/subtitles"
 SCHEMA_VERSION = 1
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 # 字幕时间轴一律相对成片起点；短句允许最多 0.1 秒显示余量（轻微压到下一句开头）。
 OVERLAP_GRACE_SECONDS = 0.1
 DEFAULT_MAX_CHARS = 16
 DEFAULT_MAX_LINES = 2
-DEFAULT_MAX_CPS = 9.0
+# VTuber 实况里短促的兴奋台词常到 10–12 字/秒；长句仍由排版切分控制。
+DEFAULT_MAX_CPS = 12.0
 DEFAULT_FONT = "Microsoft YaHei"
 
 
@@ -252,7 +254,8 @@ def _build_events(
         )
         needed_end = event["start"] + event["chars"] / limits["max_cps"]
         target_end = max(event["end"], min(needed_end, max_end))
-        event["end"] = round(target_end, 3)
+        # 向上取整到毫秒，避免四舍五入吃掉最低显示时长后又超出语速上限。
+        event["end"] = math.ceil(round(target_end * 1000, 6)) / 1000
         event_duration = max(0.001, event["end"] - event["start"])
         event["cps"] = round(event["chars"] / event_duration, 2)
         if event["cps"] > limits["max_cps"] + 0.01:

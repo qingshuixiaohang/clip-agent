@@ -53,7 +53,7 @@ def test_subtitles_builds_ja_zh_and_bilingual_files(
     assert manifest["limits"] == {
         "max_chars_per_line": 16,
         "max_lines": 2,
-        "max_cps": 9.0,
+        "max_cps": 12.0,
     }
     assert manifest["font"]["name"] == "Microsoft YaHei"
 
@@ -69,7 +69,7 @@ def test_subtitles_builds_ja_zh_and_bilingual_files(
         for line in event["lines"]:
             assert len(line) <= 16
         chars = sum(len(line) for line in event["lines"])
-        assert chars / max(0.001, event["end"] - event["start"]) <= 9.01
+        assert chars / max(0.001, event["end"] - event["start"]) <= 12.01
 
     ass = (translated_job / files["bilingual_ass"]).read_text(encoding="utf-8")
     assert "PlayResX: 320" in ass
@@ -127,7 +127,7 @@ def test_subtitles_splits_long_lines_and_reports_cps(
     manifest = json.loads(
         (transcribed_job / payload["manifest"]).read_text(encoding="utf-8")
     )
-    assert manifest["max_cps_observed"] <= 9.0
+    assert manifest["max_cps_observed"] <= 12.0
 
     for name in ("ja_srt", "zh_srt"):
         events = _parse_srt(
@@ -170,7 +170,13 @@ def test_subtitles_use_clip_relative_times(run_cli, transcribed_job):
     relative = translation_path.relative_to(transcribed_job).as_posix()
 
     result = run_cli(
-        "subtitles", transcribed_job, "--translation", relative, "--json"
+        "subtitles",
+        transcribed_job,
+        "--translation",
+        relative,
+        "--max-cps",
+        "9",
+        "--json",
     )
 
     assert result.returncode == 0, result.stderr

@@ -325,7 +325,7 @@ def _check_subtitles(
     limits = manifest.get("limits") or {}
     max_chars = int(limits.get("max_chars_per_line") or 16)
     max_lines = int(limits.get("max_lines") or 2)
-    max_cps = float(limits.get("max_cps") or 9.0)
+    max_cps = float(limits.get("max_cps") or 12.0)
 
     problems: list[str] = []
     max_observed = 0.0
