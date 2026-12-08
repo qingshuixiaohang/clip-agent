@@ -389,6 +389,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     agent.add_argument("--json", action="store_true", dest="as_json")
 
+    workbench = sub.add_parser("workbench", help="打开本机剪辑台（离线测试来源）")
+    workbench.add_argument("--port", type=int, default=8765)
+    workbench.add_argument("--runs-dir", type=Path, default=Path("data/workbench"))
+
     doctor_cmd = sub.add_parser("doctor", help="检查 FFmpeg、依赖和模型配置")
     doctor_cmd.add_argument("--json", action="store_true", dest="as_json")
 
@@ -437,6 +441,8 @@ def main(argv=None) -> int:
             return _cmd_produce(args)
         if args.command == "agent":
             return _cmd_agent(args)
+        if args.command == "workbench":
+            return _cmd_workbench(args)
         if args.command == "doctor":
             return _cmd_doctor(args)
         if args.command == "budget":
@@ -445,6 +451,26 @@ def main(argv=None) -> int:
         print(f"clipkit: {exc}", file=sys.stderr)
         return 1
     return 2
+
+
+def _cmd_workbench(args) -> int:
+    from .workbench_fixtures import fixture_workbench
+    from .workbench_http import create_server
+
+    if not 0 <= args.port <= 65535:
+        raise ClipkitError("端口必须在 0 到 65535 之间")
+    try:
+        with fixture_workbench(args.runs_dir) as workbench, create_server(
+            workbench, port=args.port
+        ) as server:
+            print(f"剪辑台（离线测试）：http://127.0.0.1:{server.server_port}/", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+    except OSError as exc:
+        raise ClipkitError(f"无法启动本机剪辑台：{exc}") from exc
+    return 0
 
 
 def _cmd_run(args) -> int:

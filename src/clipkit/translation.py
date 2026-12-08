@@ -15,7 +15,7 @@ from .jobio import (
     save_state,
     write_json,
 )
-from .llm import ChatProvider, LlmError, cost_from_usage
+from .llm import JsonChatProvider, LlmError, cost_from_usage
 
 TRANSCRIPT_PATH = "artifacts/transcript.json"
 TRANSLATE_DIR = "artifacts/translate"
@@ -31,7 +31,7 @@ TRANSLATE_SYSTEM = """你是日语到简体中文的字幕翻译。把每一行�
 
 def translate_range(
     job_dir: Path,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     *,
     start: float,
     end: float,
@@ -228,7 +228,7 @@ def translate_range(
 
 def _run_translation(
     folder: Path,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     *,
     start: float,
     end: float,
@@ -319,7 +319,7 @@ def _run_translation(
 def _glossary(
     job_dir: Path,
     folder: Path,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     glossary_text: str,
 ) -> tuple[list[dict], dict, bool]:
     if not glossary_text:

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 from .asr import DEFAULT_ASR_WORKERS, AsrProvider, transcribe_job
@@ -5,7 +6,7 @@ from .audio import prepare_audio
 from .coarse import DEFAULT_COARSE_WORKERS, coarse_job
 from .errors import ClipkitError
 from .jobs import run_job
-from .llm import ChatProvider
+from .llm import JsonChatProvider
 
 
 def prepare_job(
@@ -15,20 +16,27 @@ def prepare_job(
     asr_provider: AsrProvider,
     asr_price_per_hour_usd: float = 0.0,
     language: str = "ja",
-    llm_provider: ChatProvider | None = None,
+    llm_provider: JsonChatProvider | None = None,
     llm_price_per_1m_input_usd: float = 0.0,
     llm_price_per_1m_output_usd: float = 0.0,
     asr_workers: int = DEFAULT_ASR_WORKERS,
     coarse_workers: int = DEFAULT_COARSE_WORKERS,
     coarse: bool = True,
+    on_stage: Callable[[str], None] | None = None,
 ) -> dict:
     """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
+    if on_stage:
+        on_stage("probe")
     run = run_job(video, jobs_dir)
     job_dir = Path(run["job_dir"])
     if run.get("error"):
         raise ClipkitError(run["error"])
 
+    if on_stage:
+        on_stage("audio")
     audio = prepare_audio(job_dir)
+    if on_stage:
+        on_stage("transcribe")
     transcript = transcribe_job(
         job_dir,
         asr_provider,
@@ -38,6 +46,8 @@ def prepare_job(
     )
     coarse_result = None
     if coarse and llm_provider is not None:
+        if on_stage:
+            on_stage("coarse")
         coarse_result = coarse_job(
             job_dir,
             llm_provider,

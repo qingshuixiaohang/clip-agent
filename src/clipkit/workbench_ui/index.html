@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>剪辑台 · Clip Agent</title>
+  <link rel="stylesheet" href="/workbench.css">
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">▷</span>
+        <span><span class="product-name">剪辑台</span><span class="product-caption">CLIP AGENT / WORKBENCH</span></span>
+      </div>
+      <span class="badge"><span class="dot" aria-hidden="true"></span> 本机 · 测试模式</span>
+    </div>
+  </header>
+  <main class="workbench">
+    <section class="panel preview" aria-labelledby="preview-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">MONITOR</p><h1 id="preview-heading">成片预览</h1></div>
+        <span class="tag">中日双语 · MP4</span>
+      </header>
+      <div class="screen">
+        <video id="player" controls playsinline preload="metadata" aria-label="成片预览" hidden></video>
+        <div id="placeholder" class="placeholder">
+          <span class="play-mark" aria-hidden="true">▷</span>
+          <p id="preview-hint">等待成片</p>
+          <small>通过自检后，成片将在此就绪。</small>
+        </div>
+      </div>
+      <p id="preview-caption" class="panel-foot">成片保留来源音轨，内嵌日语／简体中文字幕。</p>
+    </section>
+
+    <section class="panel controls" aria-labelledby="controls-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">AUTO CUT</p><h2 id="controls-heading">一键剪</h2></div>
+      </header>
+      <form id="run-form">
+        <label for="link">B 站录播链接</label>
+        <div class="source-field">
+          <input id="link" type="url" required placeholder="https://www.bilibili.com/video/…" autocomplete="off" spellcheck="false" maxlength="512">
+          <button id="fill-fixture" class="link-button" type="button" disabled>填入测试链接</button>
+        </div>
+        <div class="submit-row">
+          <div class="count-field">
+            <label for="count">指定成片数</label>
+            <input id="count" type="number" required min="1" max="1" value="1">
+          </div>
+          <button id="start" class="primary" type="submit" disabled>一键剪</button>
+        </div>
+        <p class="fixture-note">测试链接不会联网。使用合成音画和固定双语台词。</p>
+        <p id="request-error" class="error" role="alert" hidden></p>
+      </form>
+      <div class="progress">
+        <div class="progress-heading"><h3>处理阶段</h3><span id="run-status" role="status">就绪</span></div>
+        <ol id="stages" class="stages" aria-label="处理阶段"></ol>
+      </div>
+    </section>
+
+    <section class="panel results" aria-labelledby="results-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">OUTPUT</p><h2 id="results-heading">成片</h2></div>
+        <span id="delivery-count" class="counter" aria-label="交付条数">0 / 1</span>
+      </header>
+      <p id="result-message" class="panel-foot" role="status">暂无成片。</p>
+      <div id="result" class="result-item" hidden>
+        <div><p id="clip-title" class="clip-title"></p><small id="clip-detail"></small></div>
+        <a id="download" class="download">保存 MP4</a>
+      </div>
+    </section>
+
+    <section class="panel editor-space" aria-labelledby="editor-heading">
+      <p class="kicker">WORKSPACE</p>
+      <h2 id="editor-heading">剪辑工作区</h2>
+      <p>此处预留给原片区间和手动剪辑。当前仅支持一键剪。</p>
+    </section>
+  </main>
+</body>
+</html>

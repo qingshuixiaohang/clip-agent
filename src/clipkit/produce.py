@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 from .checks import check_job
@@ -11,7 +12,7 @@ from .jobio import (
     save_state,
     write_json,
 )
-from .llm import ChatProvider
+from .llm import JsonChatProvider
 from .render import render_clip
 from .selection import load_selection
 from .subtitles import (
@@ -30,7 +31,7 @@ SCHEMA_VERSION = 1
 
 def produce_job(
     job_dir: Path,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     *,
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
@@ -43,6 +44,7 @@ def produce_job(
     preset: str = "veryfast",
     silent_db: float = -45.0,
     black_ratio_limit: float = 0.7,
+    on_stage: Callable[[str], None] | None = None,
 ) -> dict:
     job = load_job(job_dir)
     state = load_state(job_dir)
@@ -62,6 +64,8 @@ def produce_job(
     save_state(job_dir, state)
 
     try:
+        if on_stage:
+            on_stage("translate")
         translation = translate_range(
             job_dir,
             provider,
@@ -70,6 +74,8 @@ def produce_job(
             price_per_1m_input_usd=price_per_1m_input_usd,
             price_per_1m_output_usd=price_per_1m_output_usd,
         )
+        if on_stage:
+            on_stage("subtitles")
         subtitles = build_subtitles(
             job_dir,
             translation_path=translation["artifact"],
@@ -85,12 +91,16 @@ def produce_job(
                 f"（{max_cps:g} 字/秒），已停止渲染；"
                 "请把片段边界对齐到句子，或提高 --max-cps"
             )
+        if on_stage:
+            on_stage("render")
         rendered = render_clip(
             job_dir,
             subtitles_path=subtitles["manifest"],
             crf=crf,
             preset=preset,
         )
+        if on_stage:
+            on_stage("check")
         checked = check_job(
             job_dir,
             silent_db=silent_db,

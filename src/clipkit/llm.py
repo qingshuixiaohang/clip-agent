@@ -1,6 +1,7 @@
 import json
 import urllib.error
 import urllib.request
+from typing import Protocol
 
 from .errors import ClipkitError
 from .net import opener_for
@@ -8,6 +9,13 @@ from .net import opener_for
 
 class LlmError(ClipkitError):
     pass
+
+
+class JsonChatProvider(Protocol):
+    name: str
+    model: str
+
+    def complete_json(self, system: str, user: str) -> tuple[dict, dict]: ...
 
 
 class ChatProvider:

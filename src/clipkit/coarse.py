@@ -17,7 +17,7 @@ from .jobio import (
     save_state,
     write_json,
 )
-from .llm import ChatProvider, LlmError, cost_from_usage
+from .llm import JsonChatProvider, LlmError, cost_from_usage
 
 TRANSCRIPT_PATH = "artifacts/transcript.json"
 CANDIDATES_PATH = "artifacts/candidates.json"
@@ -83,7 +83,7 @@ def build_windows(
 
 def coarse_job(
     job_dir: Path,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     *,
     window_seconds: float = 180.0,
     overlap_seconds: float = 60.0,
@@ -214,7 +214,7 @@ def _run_coarse(
     windows: list[dict],
     window_seconds: float,
     overlap_seconds: float,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     cache_fingerprint: str,
     top: int,
     batch_size: int,
@@ -358,7 +358,7 @@ def _run_coarse(
 
 def _coarse_batch(
     item: dict,
-    provider: ChatProvider,
+    provider: JsonChatProvider,
     cache_fingerprint: str,
 ) -> tuple[dict, dict]:
     batch = item["batch"]
