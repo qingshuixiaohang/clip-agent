@@ -1,12 +1,17 @@
+import base64
 import hashlib
 import json
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+from typing import Protocol
 
 from .errors import ClipkitError
+from .media import ffmpeg_path
 from .net import opener_for
 from .jobio import (
     budget_gate,
@@ -30,6 +35,13 @@ SCHEMA_VERSION = 1
 
 class AsrError(ClipkitError):
     pass
+
+
+class AsrProvider(Protocol):
+    name: str
+    model: str
+
+    def transcribe(self, audio_path: Path, *, language: str = "ja") -> dict: ...
 
 
 class HttpAsrProvider:
@@ -85,9 +97,248 @@ class HttpAsrProvider:
         return payload
 
 
+class BailianAsrProvider:
+    """阿里云百炼 Qwen-Audio-ASR 原生接口适配器，返回带时间戳的分段。"""
+
+    name = "bailian"
+    ENDPOINT_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
+    MAX_ENCODED_BYTES = 9_500_000
+
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        *,
+        api_key: str | None = None,
+        timeout: float = 600.0,
+        sample_rate: int = 16000,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.timeout = timeout
+        self.sample_rate = sample_rate
+
+    def transcribe(self, audio_path: Path, *, language: str = "ja") -> dict:
+        url = self._endpoint()
+        data_uri, audio_format = _encode_audio(audio_path, self.MAX_ENCODED_BYTES)
+        body = {
+            "model": self.model,
+            "input": {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_audio",
+                                "input_audio": {"data": data_uri},
+                            }
+                        ],
+                    }
+                ]
+            },
+            "parameters": {
+                "format": audio_format,
+                "sample_rate": str(self.sample_rate),
+                "language_hints": [language],
+            },
+        }
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+        )
+        request.add_header("Content-Type", "application/json")
+        request.add_header("X-DashScope-SSE", "disable")
+        if self.api_key:
+            request.add_header("Authorization", f"Bearer {self.api_key}")
+
+        try:
+            with opener_for(url).open(request, timeout=self.timeout) as response:
+                content_type = response.headers.get_content_type()
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace").strip()
+            raise AsrError(
+                f"ASR 接口返回 {exc.code}：{detail or exc.reason}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise AsrError(f"连接 ASR 接口失败：{exc.reason}") from exc
+
+        if content_type == "text/event-stream":
+            output, usage = _parse_bailian_sse(raw)
+        else:
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise AsrError(
+                    "ASR 接口返回的不是合法 JSON：" + raw[:200].decode("utf-8", "replace")
+                ) from exc
+            if not payload.get("output") and payload.get("message"):
+                raise AsrError(
+                    f"ASR 接口返回错误：{payload.get('message')}"
+                )
+            output = payload.get("output") or {}
+            usage = payload.get("usage") or {}
+
+        return _bailian_payload(output, language=language, usage=usage)
+
+    def _endpoint(self) -> str:
+        if self.base_url.endswith(self.ENDPOINT_PATH):
+            return self.base_url
+        return self.base_url + self.ENDPOINT_PATH
+
+
+def _encode_audio(audio_path: Path, max_encoded: int) -> tuple[str, str]:
+    data = audio_path.read_bytes()
+    audio_format = _audio_format(audio_path.suffix)
+    if _base64_size(len(data)) > max_encoded:
+        data, audio_format = _compress_audio(audio_path)
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{_mime_type(audio_format)};base64,{encoded}", audio_format
+
+
+def _base64_size(size: int) -> int:
+    return (size + 2) // 3 * 4
+
+
+def _audio_format(suffix: str) -> str:
+    value = suffix.lower().lstrip(".")
+    if value == "mp3":
+        return "mp3"
+    if value in ("opus", "ogg"):
+        return "opus"
+    return "wav"
+
+
+def _mime_type(audio_format: str) -> str:
+    if audio_format == "mp3":
+        return "audio/mpeg"
+    if audio_format == "opus":
+        return "audio/ogg"
+    return "audio/wav"
+
+
+def _compress_audio(audio_path: Path) -> tuple[bytes, str]:
+    """超过接口大小上限时转成 48kbps 单声道 MP3，避免本地分片被拒。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "asr.mp3"
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_path(),
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(audio_path),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-b:a",
+                    "48k",
+                    str(out),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise AsrError(f"压缩音频失败：{(exc.stderr or '').strip()[:300]}") from exc
+        return out.read_bytes(), "mp3"
+
+
+def _parse_bailian_sse(raw: bytes) -> tuple[dict, dict]:
+    sentences: dict[int, dict] = {}
+    text = ""
+    usage: dict = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:") :].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event.get("usage"), dict):
+            usage = event["usage"]
+        output = event.get("output") or {}
+        if isinstance(output.get("usage"), dict):
+            usage = output["usage"]
+        if isinstance(output.get("text"), str):
+            text = output["text"]
+        _merge_sentence(sentences, output.get("sentence"))
+        for sentence in output.get("sentences") or []:
+            _merge_sentence(sentences, sentence)
+    merged = [sentences[key] for key in sorted(sentences)]
+    return {"sentences": merged, "text": text}, usage
+
+
+def _merge_sentence(store: dict[int, dict], sentence) -> None:
+    if not isinstance(sentence, dict):
+        return
+    sentence_id = sentence.get("sentence_id")
+    if not isinstance(sentence_id, int):
+        return
+    current = dict(store.get(sentence_id) or {})
+    current.update({key: value for key, value in sentence.items() if value is not None})
+    store[sentence_id] = current
+
+
+def _bailian_payload(output: dict, *, language: str, usage: dict) -> dict:
+    sentences = output.get("sentences")
+    if not isinstance(sentences, list) or not sentences:
+        single = output.get("sentence")
+        sentences = [single] if isinstance(single, dict) else []
+
+    segments = []
+    for sentence in sentences:
+        if not isinstance(sentence, dict):
+            continue
+        text = str(sentence.get("text") or "").strip()
+        if not text:
+            continue
+        end_ms = sentence.get("end_time")
+        if end_ms is None:
+            word_ends = [
+                word.get("end_time")
+                for word in sentence.get("words") or []
+                if isinstance(word, dict) and isinstance(word.get("end_time"), (int, float))
+            ]
+            end_ms = max(word_ends) if word_ends else None
+        start_ms = sentence.get("begin_time")
+        if not isinstance(start_ms, (int, float)) or not isinstance(end_ms, (int, float)):
+            continue
+        start = max(0.0, float(start_ms) / 1000.0)
+        end = float(end_ms) / 1000.0
+        if end <= start:
+            end = start + 0.01
+        segments.append(
+            {"start": round(start, 3), "end": round(end, 3), "text": text}
+        )
+
+    text = str(output.get("text") or "").strip()
+    if not text:
+        text = " ".join(segment["text"] for segment in segments)
+    duration = None
+    if isinstance(usage, dict) and isinstance(usage.get("duration"), (int, float)):
+        duration = float(usage["duration"])
+    return {
+        "language": language,
+        "text": text,
+        "segments": segments,
+        "duration": duration,
+    }
+
+
 def transcribe_job(
     job_dir: Path,
-    provider: HttpAsrProvider,
+    provider: AsrProvider,
     *,
     language: str = "ja",
     price_per_hour_usd: float = 0.0,
@@ -179,7 +430,7 @@ def transcribe_job(
 def _run_transcription(
     job_dir: Path,
     manifest: dict,
-    provider: HttpAsrProvider,
+    provider: AsrProvider,
     language: str,
     price_per_hour_usd: float,
     state: dict,
@@ -293,7 +544,7 @@ def _run_transcription(
 def _cached_cost(
     job_dir: Path,
     manifest: dict,
-    provider: HttpAsrProvider,
+    provider: AsrProvider,
     language: str,
     price_per_hour_usd: float,
 ) -> float:

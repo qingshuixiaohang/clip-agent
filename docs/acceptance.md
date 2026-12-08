@@ -7,7 +7,7 @@
 - [ ] Windows / macOS / Linux 上装好 Python 3.12、`uv`、FFmpeg（需要 libass，能跑 `subtitles` 滤镜）。
 - [ ] 自己准备一段真实日语 VTuber 游戏直播录播（优先《鸣潮》剧情回放），不要预先剪好，也不要告诉 Agent 时间点。
 - [ ] 准备两个付费 API：
-  - ASR：OpenAI 兼容的 `/audio/transcriptions`，支持 `verbose_json` 和分段时间戳。默认按阿里云百炼 Qwen3-ASR 的接口形状写。
+  - ASR：默认按阿里云百炼 Qwen-Audio-ASR 原生接口写（带毫秒时间戳，支持本地音频 base64）。也可以把 `CLIPKIT_ASR_PROVIDER` 设为 `http`，改用任意 OpenAI 兼容的 `/audio/transcriptions`（需要 `verbose_json` 和分段时间戳）。
   - 聊天模型：OpenAI 兼容的 `/chat/completions`，支持 `response_format: json_object`。粗筛和翻译共用。
 - [ ] 知道两个模型的价格，填进环境变量；不知道就填 0，报告里会记 0，但预算保护会失效。
 
@@ -16,9 +16,10 @@
 PowerShell：
 
 ```powershell
-$env:CLIPKIT_ASR_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
+$env:CLIPKIT_ASR_PROVIDER="bailian"
+$env:CLIPKIT_ASR_BASE_URL="https://dashscope.aliyuncs.com"
 $env:CLIPKIT_ASR_API_KEY="sk-..."
-$env:CLIPKIT_ASR_MODEL="qwen3-asr-flash"
+$env:CLIPKIT_ASR_MODEL="qwen-audio-3.0-asr-flash"
 $env:CLIPKIT_ASR_PRICE_PER_HOUR_USD="0.10"
 
 $env:CLIPKIT_LLM_BASE_URL="https://你的服务/v1"

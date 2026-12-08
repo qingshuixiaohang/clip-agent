@@ -40,9 +40,10 @@ uv run clipkit doctor
 配置模型接口（只支持付费 API，不做本地模型部署）：
 
 ```powershell
-$env:CLIPKIT_ASR_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1"
+$env:CLIPKIT_ASR_PROVIDER="bailian"
+$env:CLIPKIT_ASR_BASE_URL="https://dashscope.aliyuncs.com"
 $env:CLIPKIT_ASR_API_KEY="sk-..."
-$env:CLIPKIT_ASR_MODEL="qwen3-asr-flash"
+$env:CLIPKIT_ASR_MODEL="qwen-audio-3.0-asr-flash"
 $env:CLIPKIT_LLM_BASE_URL="https://你的聊天模型服务/v1"
 $env:CLIPKIT_LLM_API_KEY="sk-..."
 $env:CLIPKIT_LLM_MODEL="glm-5.3-flash"

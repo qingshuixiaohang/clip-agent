@@ -39,6 +39,83 @@ def _transcribe(run_cli, job_dir, fake_asr):
     )
 
 
+def _transcribe_bailian(run_cli, job_dir, fake_asr):
+    return run_cli(
+        "transcribe",
+        job_dir,
+        "--asr-provider",
+        "bailian",
+        "--asr-base-url",
+        f"http://127.0.0.1:{fake_asr.server_address[1]}",
+        "--asr-model",
+        "fake-bailian",
+        "--asr-price-per-hour-usd",
+        "0.6",
+        "--json",
+    )
+
+
+def test_transcribe_bailian_native_api_with_timestamps(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+
+    result = _transcribe_bailian(run_cli, job_dir, fake_asr)
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["chunk_count"] == 3
+    assert payload["segment_count"] == 3
+
+    manifest = json.loads(
+        (job_dir / "artifacts/audio/chunks.json").read_text(encoding="utf-8")
+    )
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert transcript["provider"] == "bailian"
+    assert transcript["model"] == "fake-bailian"
+    assert [segment["text"] for segment in transcript["segments"]] == [
+        "bailian-0",
+        "bailian-1",
+        "bailian-2",
+    ]
+    for chunk, segment in zip(manifest["chunks"], transcript["segments"]):
+        assert segment["start"] == pytest.approx(chunk["start"] + 0.5, abs=1e-6)
+        assert segment["end"] == pytest.approx(chunk["start"] + 1.5, abs=1e-6)
+
+    first = fake_asr.calls[0]
+    assert (
+        first["path"]
+        == "/api/v1/services/aigc/multimodal-generation/generation"
+    )
+    parameters = first["body"]["parameters"]
+    assert parameters["format"] == "wav"
+    assert parameters["sample_rate"] == "16000"
+    assert parameters["language_hints"] == ["ja"]
+    content = first["body"]["input"]["messages"][0]["content"][0]
+    assert content["type"] == "input_audio"
+
+
+def test_transcribe_bailian_parses_sse_stream(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+    fake_asr.sse = True
+
+    result = _transcribe_bailian(run_cli, job_dir, fake_asr)
+
+    assert result.returncode == 0, result.stderr
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert [segment["text"] for segment in transcript["segments"]] == [
+        "bailian-0",
+        "bailian-1",
+        "bailian-2",
+    ]
+
+
 def test_transcribe_stitches_timestamps_and_records_cost(
     run_cli, silent_video, tmp_path, fake_asr
 ):

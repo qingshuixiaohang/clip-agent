@@ -6,7 +6,12 @@ from pathlib import Path
 
 from . import __version__
 from .agent import DEFAULT_MODEL, run_agent
-from .asr import HttpAsrProvider, transcribe_job
+from .asr import (
+    AsrProvider,
+    BailianAsrProvider,
+    HttpAsrProvider,
+    transcribe_job,
+)
 from .audio import prepare_audio
 from .checks import check_job
 from .coarse import coarse_job
@@ -39,10 +44,26 @@ def _env_float(name: str, default: float = 0.0) -> float:
 
 
 def _add_asr_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--asr-base-url", default=None)
+    parser.add_argument(
+        "--asr-provider",
+        default=os.environ.get("CLIPKIT_ASR_PROVIDER") or "http",
+        choices=["http", "bailian"],
+        help=(
+            "http = OpenAI 兼容 /audio/transcriptions；"
+            "bailian = 百炼 Qwen-Audio-ASR 原生接口（带时间戳）"
+        ),
+    )
+    parser.add_argument(
+        "--asr-base-url",
+        default=None,
+        help=(
+            "ASR 接口地址。http 模式填到 /v1；"
+            "bailian 模式填 https://dashscope.aliyuncs.com"
+        ),
+    )
     parser.add_argument(
         "--asr-model",
-        default=os.environ.get("CLIPKIT_ASR_MODEL") or "qwen3-asr-flash",
+        default=os.environ.get("CLIPKIT_ASR_MODEL") or "qwen-audio-3.0-asr-flash",
     )
     parser.add_argument("--asr-api-key-env", default="CLIPKIT_ASR_API_KEY")
     parser.add_argument(
@@ -106,20 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe = sub.add_parser("transcribe", help="调用语音识别，生成整场日语转写")
     transcribe.add_argument("job", type=Path)
     transcribe.add_argument("--jobs-dir", type=Path, default=Path("data/jobs"))
-    transcribe.add_argument(
-        "--asr-base-url",
-        default=None,
-        help="ASR 接口根地址，例如 https://dashscope.aliyuncs.com/compatible-mode/v1",
-    )
-    transcribe.add_argument("--asr-model", default="qwen3-asr-flash")
-    transcribe.add_argument("--asr-api-key-env", default="CLIPKIT_ASR_API_KEY")
-    transcribe.add_argument(
-        "--asr-price-per-hour-usd",
-        type=float,
-        default=0.0,
-        help="每小时音频单价，用于记账；未配置时记 0",
-    )
-    transcribe.add_argument("--language", default="ja")
+    _add_asr_args(transcribe)
     transcribe.add_argument("--json", action="store_true", dest="as_json")
 
     index = sub.add_parser("index", help="按关键词或时间段查整场转写")
@@ -495,15 +503,19 @@ def _chat_provider(args) -> ChatProvider:
     )
 
 
-def _asr_provider(args) -> HttpAsrProvider:
+def _asr_provider(args) -> AsrProvider:
     base_url = args.asr_base_url or os.environ.get("CLIPKIT_ASR_BASE_URL")
     if not base_url:
         raise ClipkitError("需要 --asr-base-url 或环境变量 CLIPKIT_ASR_BASE_URL")
-    return HttpAsrProvider(
-        base_url,
-        args.asr_model,
-        api_key=os.environ.get(args.asr_api_key_env),
+    provider = (
+        getattr(args, "asr_provider", None)
+        or os.environ.get("CLIPKIT_ASR_PROVIDER")
+        or "http"
     )
+    api_key = os.environ.get(args.asr_api_key_env)
+    if provider == "bailian":
+        return BailianAsrProvider(base_url, args.asr_model, api_key=api_key)
+    return HttpAsrProvider(base_url, args.asr_model, api_key=api_key)
 
 
 def _cmd_subtitles(args) -> int:

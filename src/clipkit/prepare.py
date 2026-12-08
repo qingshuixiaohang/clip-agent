@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from .asr import HttpAsrProvider, transcribe_job
+from .asr import AsrProvider, transcribe_job
 from .audio import prepare_audio
 from .coarse import coarse_job
 from .errors import ClipkitError
@@ -12,7 +12,7 @@ def prepare_job(
     video: Path,
     jobs_dir: Path,
     *,
-    asr_provider: HttpAsrProvider,
+    asr_provider: AsrProvider,
     asr_price_per_hour_usd: float = 0.0,
     language: str = "ja",
     llm_provider: ChatProvider | None = None,

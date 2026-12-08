@@ -1,3 +1,4 @@
+import base64
 import http.server
 import json
 import os
@@ -135,6 +136,7 @@ class _FakeAsrServer(http.server.ThreadingHTTPServer):
         self.calls = []
         self.fail_at = None
         self.segments_every = None
+        self.sse = False
 
 
 def _wav_seconds(data: bytes) -> float:
@@ -171,6 +173,11 @@ class _FakeAsrHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
+        if self.path.endswith(
+            "/api/v1/services/aigc/multimodal-generation/generation"
+        ):
+            self._handle_bailian(body)
+            return
         parsed = _parse_multipart(body, self.headers.get("Content-Type", ""))
         filename = parsed.get("filename", "")
         match = re.search(r"chunk_(\d+)", filename)
@@ -235,6 +242,100 @@ class _FakeAsrHandler(http.server.BaseHTTPRequestHandler):
         data = json.dumps(payload).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle_bailian(self, body: bytes) -> None:
+        try:
+            request = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            request = {}
+        index = len(self.server.calls)
+        audio_bytes = b""
+        try:
+            data_uri = request["input"]["messages"][0]["content"][0][
+                "input_audio"
+            ]["data"]
+            audio_bytes = base64.b64decode(data_uri.split(",", 1)[1])
+        except (KeyError, IndexError, TypeError, ValueError):
+            pass
+        self.server.calls.append(
+            {
+                "index": index,
+                "filename": "",
+                "fields": {},
+                "body": request,
+                "bytes": len(audio_bytes),
+                "path": self.path,
+            }
+        )
+        if (
+            self.server.fail_at is not None
+            and len(self.server.calls) == self.server.fail_at
+        ):
+            self._send_json({"error": "injected failure"}, status=500)
+            return
+
+        duration = _wav_seconds(audio_bytes)
+        sentence = {
+            "sentence_id": 1,
+            "begin_time": 500,
+            "end_time": 1500,
+            "text": f"bailian-{index}",
+            "sentence_end": True,
+            "words": [
+                {
+                    "begin_time": 500,
+                    "end_time": 1500,
+                    "text": f"bailian-{index}",
+                }
+            ],
+        }
+        if self.server.sse:
+            events = [
+                {
+                    "output": {
+                        "sentence": {
+                            **sentence,
+                            "end_time": None,
+                            "sentence_end": False,
+                        },
+                        "text": "",
+                    },
+                    "usage": {"duration": duration},
+                },
+                {
+                    "output": {"sentence": sentence, "text": sentence["text"]},
+                    "usage": {"duration": duration},
+                },
+            ]
+            data = "".join(
+                "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+                for event in events
+            ) + "data: [DONE]\n\n"
+            self._send_bytes(data.encode("utf-8"), "text/event-stream")
+            return
+        self._send_json(
+            {
+                "request_id": "fake",
+                "output": {"sentence": sentence, "text": sentence["text"]},
+                "usage": {"duration": duration},
+            }
+        )
+
+    def _send_json(self, payload: dict, *, status: int = 200) -> None:
+        self._send_bytes(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            "application/json",
+            status=status,
+        )
+
+    def _send_bytes(
+        self, data: bytes, content_type: str, *, status: int = 200
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
