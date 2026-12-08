@@ -6,7 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .workbench import BusyRun, InvalidRun, Workbench
+from .workbench import BusyRun, InvalidRun, RunStorageError, Workbench
 from .workbench_trim import BusyTrim, InvalidTrim, UnknownTrim
 
 _ASSETS = Path(__file__).with_name("workbench_ui")
@@ -16,7 +16,10 @@ _PAGES = {
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
     "/workbench-trim.css": ("workbench-trim.css", "text/css; charset=utf-8"),
     "/workbench-trim.js": ("workbench-trim.js", "text/javascript; charset=utf-8"),
+    "/workbench-history.css": ("workbench-history.css", "text/css; charset=utf-8"),
+    "/workbench-history.js": ("workbench-history.js", "text/javascript; charset=utf-8"),
 }
+_RUN_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})")
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
 _EDIT_ROUTE = re.compile(r"/api/(source|trim)/([0-9a-f]{32})")
 _POST_FIELDS = {
@@ -53,17 +56,25 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._allow():
             return
         if self.path == "/api/run":
-            self._send_json(200, {
-                "run": self.server.workbench.current(),
-                "fixture_link": self.server.workbench.fixture_link,
-            })
+            self._send_json(200, self.server.workbench.overview())
+            return
+        match = _RUN_ROUTE.fullmatch(self.path)
+        if match:
+            run = self.server.workbench.get_run(match[1])
+            if run is None:
+                self._send_json(404, {"error": "找不到此任务。"})
+            else:
+                self._send_json(200, {"run": run})
             return
         match = _EDIT_ROUTE.fullmatch(self.path)
         if match:
             kind, resource_id = match.groups()
-            trim = self.server.workbench.trim
+            workbench = self.server.workbench
             try:
-                result = {"source": trim.source(resource_id)} if kind == "source" else {"edit": trim.edit(resource_id)}
+                if kind == "source":
+                    result = {"source": workbench.trim_source(resource_id)}
+                else:
+                    result = {"edit": workbench.trim.edit(resource_id)}
             except UnknownTrim as exc:
                 self._send_json(404, {"error": str(exc)})
             else:
@@ -131,6 +142,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": str(exc)})
         except (BusyRun, BusyTrim) as exc:
             self._send_json(409, {"error": str(exc)})
+        except RunStorageError as exc:
+            self._send_json(503, {"error": str(exc)})
         else:
             self._send_json(202, result)
 

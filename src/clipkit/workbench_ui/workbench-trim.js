@@ -60,9 +60,14 @@ class TrimEditor {
     this.updateControls();
   }
 
+  showAiResult(run) {
+    this.result = run;
+    this.updateControls();
+  }
+
   updateControls() {
     const locked = this.busy || !this.connected;
-    const hasAi = Boolean(this.run?.clips?.length);
+    const hasAi = Boolean(this.result?.clips?.length);
     const valid = this.draft && this.readRange();
     this.original.disabled = locked;
     this.editAi.disabled = locked || !hasAi;
@@ -103,10 +108,11 @@ class TrimEditor {
   }
 
   async openAiRange() {
-    const clip = this.run?.clips?.[0];
+    const run = this.result;
+    const clip = run?.clips?.[0];
     if (!clip) return;
     await this.perform("正在定位选片记录对应的原片区间。", async () => {
-      const {source} = await trimRequest(`/api/source/${clip.source_id ?? this.run.source_id}`);
+      const {source} = await trimRequest(`/api/source/${clip.source_id ?? run.source_id}`);
       this.loadSource(source, clip.source_range);
     });
   }

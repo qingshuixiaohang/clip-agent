@@ -319,3 +319,41 @@ def test_trim_uses_video_bounds_when_the_audio_track_ends_first(tmp_path, ffmpeg
         assert result["status"] == "completed", result
         assert result["source_range"] == {"start": 11.8, "end": 16.5}
         assert result["duration_seconds"] == pytest.approx(4.7, abs=0.06)
+
+
+def test_a_historical_ai_clip_can_edit_its_own_original_after_restart(tmp_path, ffmpeg_available):
+    from clipkit.workbench_fixtures import fixture_workbench
+
+    runs = tmp_path / "runs"
+    with running(fixture_workbench(runs)) as port:
+        assert start(port, FIXTURE_LINK)[0] == 202
+        older = finished(port)
+        original_ai, = older["clips"]
+        ai_before = request(port, "GET", original_ai["preview_url"])[2]
+        assert start(port, FIXTURE_LINK)[0] == 202
+        latest = finished(port)
+
+    class OfflineReplaySource(FixtureSource):
+        def acquire(self, *args):
+            pytest.fail("editing a restored AI result must use the original that was already acquired")
+
+    class OfflineReplayChat(FixtureChat):
+        def complete_json(self, *args):
+            pytest.fail("the restored source already has these translations")
+
+    workbench = Workbench(runs, source=OfflineReplaySource(), asr=FixtureAsr(),
+                          llm=OfflineReplayChat(), select=lambda _: pytest.fail("unexpected select"))
+    with running(workbench) as port:
+        assert current(port) == latest
+        status, _, body = request(port, "GET", f"/api/runs/{older['id']}")
+        assert status == 200
+        historical = json.loads(body)["run"]
+        source = wait_for(port, f"/api/source/{historical['source_id']}", "source")
+        assert source["duration_seconds"] == 18
+        assert source["id"] != latest["source_id"]
+        assert request(port, "HEAD", source["preview_url"])[0] == 200
+        edit = export_range(port, source["id"], 4, 12.8)
+        assert edit["status"] == "completed", edit
+        assert edit["preview_url"] != original_ai["preview_url"]
+        assert request(port, "GET", original_ai["preview_url"])[2] == ai_before
+        assert current(port) == latest

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from .asr import AsrProvider
 from .errors import BudgetExceeded, ClipkitError
-from .jobio import load_job, write_json
+from .jobio import load_job, read_json, write_json
 from .jobs import run_job
 from .llm import JsonChatProvider
 from .media import managed_media_file
@@ -154,6 +154,29 @@ class WorkbenchTrim:
         with self._lock:
             self._originals[source_id] = original
 
+    def restore_source(self, directory: Path, source_id: str, link: str) -> None:
+        """Reopen a verified original without downloading it or calling a model."""
+        original = _Original(directory, source_id, link)
+        try:
+            record = read_json(managed_media_file(directory / "run.json", directory))
+            if record["run_id"] != directory.name or record["source"]["id"] != source_id:
+                raise ClipkitError("原录播记录不匹配")
+            prep = record["preparation"]
+            relative_job = Path(prep["directory"])
+            if relative_job.anchor or ".." in relative_job.parts:
+                raise ClipkitError("备料不在任务目录内")
+            job_dir = directory / relative_job
+            job = read_json(managed_media_file(job_dir / "job.json", directory))
+            state = read_json(managed_media_file(job_dir / "state.json", directory))
+            probe = state["steps"]["probe"]
+            if job["input_fingerprint"] != prep["source_fingerprint"] or probe["status"] != "done":
+                raise ClipkitError("备料与原录播记录不匹配")
+            self._ready(original, {"job_dir": str(job_dir), "video": probe["summary"]})
+        except (ClipkitError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise UnknownTrim("此任务的原录播或备料已不可用，不能从此区间开剪。") from exc
+        with self._lock:
+            self._originals[source_id] = original
+
     def source(self, source_id: str) -> dict:
         with self._lock:
             original = self._originals.get(source_id)
@@ -212,10 +235,12 @@ class WorkbenchTrim:
             raise ClipkitError("原录播没有有效的时长或音轨")
         job_dir = Path(probed["job_dir"])
         source = load_job(job_dir)["input"]
+        original.file_stamp = (source["size_bytes"], source["mtime_ns"])
+        if Path(source["path"]) != original.path or not self._available(original):
+            raise ClipkitError("原录播与备料时的文件不匹配")
         with self._lock:
             original.job_dir = job_dir
             original.duration = duration
-            original.file_stamp = (source["size_bytes"], source["mtime_ns"])
             original.status = "ready"
             self._media[original.directory.name, original.media_id] = original
 
