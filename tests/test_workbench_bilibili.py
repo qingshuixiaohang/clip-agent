@@ -166,6 +166,10 @@ def test_one_p_downloads_before_paid_work_and_delivers_original_and_clip(tmp_pat
         assert status == 206 and initial_bytes == original[:128]
         assert str(tmp_path) not in json.dumps(run) and CDN not in json.dumps(run)
 
+    with running(models.workbench(tmp_path / "runs", transport)) as reopened:
+        assert current(reopened)["source_id"] == run["source_id"]
+        assert request(reopened, "GET", original_url)[2] == original
+
     assert transport.play_requests == [611]
     assert transport.downloads == ["/611.video", "/611.audio"]
     assert {"ASR", "LLM", "Agent"} == set(models.calls)
