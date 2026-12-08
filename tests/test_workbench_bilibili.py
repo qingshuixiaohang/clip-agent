@@ -30,8 +30,9 @@ class Response(io.BytesIO):
 
 
 class BilibiliTransport:
-    def __init__(self, streams=(b"not a video", b"not an audio track")):
-        self.pages = [{"page": 1, "cid": 611, "part": "前半", "duration": 18}]
+    def __init__(self, streams=(b"not a video", b"not an audio track"), *, duration=18):
+        self.duration = duration
+        self.pages = [{"page": 1, "cid": 611, "part": "前半", "duration": duration}]
         self.rights = {"download": 1}
         self.view_fields = {}
         self.extra_video_tracks = []
@@ -54,7 +55,7 @@ class BilibiliTransport:
                 assert query["bvid"] == [BVID]
                 cid = int(query["cid"][0])
                 self.play_requests.append(cid)
-                payload = {"timelength": 18_000, "quality": 32, "dash": {
+                payload = {"timelength": self.duration * 1000, "quality": 32, "dash": {
                     "video": [{"id": 32, "codecs": "avc1.64001F", "baseUrl": f"{CDN}/{cid}.video"},
                               *self.extra_video_tracks],
                     "audio": [{"id": 30280, "codecs": "mp4a.40.2", "base_url": f"{CDN}/{cid}.audio"}],
@@ -68,14 +69,17 @@ class BilibiliTransport:
 
 @pytest.fixture(scope="module")
 def dash_streams(tmp_path_factory):
+    return synthesize_dash(tmp_path_factory.mktemp("dash"), 18)
+
+
+def synthesize_dash(folder, duration):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg/ffprobe 未安装")
-    folder = tmp_path_factory.mktemp("dash")
     video, audio = folder / "picture.mp4", folder / "sound.m4a"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error",
-         "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=18",
-         "-f", "lavfi", "-i", "sine=frequency=523:duration=18",
+         "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24:duration={duration}",
+         "-f", "lavfi", "-i", f"sine=frequency=523:duration={duration}",
          "-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
          "-map", "1:a", "-c:a", "aac", str(audio)],
         check=True, capture_output=True, timeout=20,
@@ -395,13 +399,7 @@ def cli_running(monkeypatch, *args):
     assert bound.get(timeout=1) == 0
 
 
-@pytest.mark.parametrize("asr_rate", ["10", "999"])
-def test_live_cli_uses_configured_models_and_prices(
-    tmp_path, dash_streams, monkeypatch, fake_asr, fake_llm, asr_rate,
-):
-    from clipkit import bilibili
-    from test_agent import FAKE_SELECT, _fake_command
-
+def configure_model_substitutes(monkeypatch, fake_asr, fake_llm, asr_rate="10"):
     fake_asr.segments_every = 2.0
     for name, value in {
         "CLIPKIT_ASR_PROVIDER": "http",
@@ -419,6 +417,18 @@ def test_live_cli_uses_configured_models_and_prices(
         "CLIPKIT_TEST_ASR_KEY": "asr-key-must-stay-on-server",
     }.items():
         monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("asr_rate", ["10", "999"])
+def test_live_cli_uses_configured_models_and_prices(
+    tmp_path, dash_streams, monkeypatch, fake_asr, fake_llm, asr_rate,
+):
+    from clipkit import bilibili
+    from test_agent import _fake_command
+
+    configure_model_substitutes(monkeypatch, fake_asr, fake_llm, asr_rate)
+    monkeypatch.setenv("CLIPKIT_TEST_CLIP_COUNT", "1")
+    monkeypatch.setenv("CLIPKIT_TEST_OMIT_CORE", "0")
     transport = BilibiliTransport(dash_streams)
     monkeypatch.setattr(bilibili, "_anonymous_get", transport)
     fake_agent = _fake_command(tmp_path, '''
@@ -428,7 +438,7 @@ assert sys.argv[sys.argv.index("--max-budget-usd") + 1] == "0.1200"
 assert os.getcwd() == os.environ["CLIPKIT_JOB_DIR"]
 assert "CLIPKIT_LLM_API_KEY" not in os.environ
 assert "CLIPKIT_TEST_ASR_KEY" not in os.environ
-''' + FAKE_SELECT)
+''' + _BATCH_AGENT)
     runs = tmp_path / "runs"
     with cli_running(monkeypatch, "--runs-dir", runs, "--claude-command", fake_agent,
                      "--agent-max-budget-usd", "0.12", "--asr-api-key-env", "CLIPKIT_TEST_ASR_KEY") as port:
@@ -459,6 +469,107 @@ assert "CLIPKIT_TEST_ASR_KEY" not in os.environ
     assert costs["agent"]["cost_usd"] == pytest.approx(0.011)
     assert costs["coarse"]["cost_usd"] > 0 and costs["translate"]["cost_usd"] > 0
     decode_mp4(tmp_path, "live-entry.mp4", saved, 10)
+
+
+_BATCH_AGENT = '''
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+prompt = sys.argv[sys.argv.index("-p") + 1]
+request_path = "artifacts/workbench-selection-request.json"
+assert request_path in prompt and "--candidate" in prompt and "--core" in prompt
+job = Path(os.environ["CLIPKIT_JOB_DIR"])
+request = json.loads((job / request_path).read_text(encoding="utf-8"))
+assert request["count"] == int(os.environ["CLIPKIT_TEST_CLIP_COUNT"])
+assert "次优候选" in request["guidance"]
+delivered = [(item["start"], item["end"], item["core_seconds"]) for item in request["delivered"]]
+assert delivered == [(2, 14, 8), (18, 30, 24)][:len(delivered)]
+if not delivered:
+    assert request["retry_reason"] is None
+    choice = (0, 10, 4) if request["count"] == 1 else (2, 14, 8)
+elif len(delivered) == 1 and request["retry_reason"] is None:
+    # Try an alternative edit of the first highlight; it must not be counted.
+    choice = (4, 16, 8)
+elif len(delivered) == 1:
+    assert "重复" in request["retry_reason"]
+    choice = (18, 30, 24)
+else:
+    assert request["retry_reason"] is None
+    choice = None
+
+if choice is None:
+    args = ["--none", "--reason", "没有第三个独立时刻"]
+else:
+    start, end, core = choice
+    args = ["--start", str(start), "--end", str(end), "--title", f"测试 {core}",
+            "--candidate", "c001", "--reason", "有完整情节"]
+    if os.environ.get("CLIPKIT_TEST_OMIT_CORE") != "1":
+        args += ["--core", str(core)]
+subprocess.run([sys.executable, "-m", "clipkit", "select", str(job), *args,
+                "--evidence", "chunk-0-1", "--json"], check=True, stdout=subprocess.DEVNULL)
+print(json.dumps({"result": "recorded", "total_cost_usd": 0.99,
+                  "usage": {"input_tokens": 3000, "output_tokens": 500}}))
+'''
+
+
+@pytest.mark.parametrize("count,cap,omit_core,delivered,attempts,message", [
+    (2, 0.12, False, 2, 3, None),
+    (3, 0.12, False, 2, 4, "没有更多"),
+    (2, 0.012, False, 1, 1, "预算"),
+    (2, 0.12, True, 0, 1, "未交齐"),
+], ids=["deduplicated", "shortage", "budget", "explicit-core-required"])
+def test_live_batch_uses_distinct_moments_within_the_agent_budget(
+    tmp_path, monkeypatch, fake_asr, fake_llm, count, cap, omit_core, delivered, attempts, message,
+):
+    from clipkit import bilibili
+    from test_agent import _fake_command
+
+    configure_model_substitutes(monkeypatch, fake_asr, fake_llm)
+    monkeypatch.setenv("CLIPKIT_TEST_CLIP_COUNT", str(count))
+    monkeypatch.setenv("CLIPKIT_TEST_OMIT_CORE", "1" if omit_core else "0")
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 34), duration=34)
+    transport.pages.append({"page": 2, "cid": 922, "part": "后半", "duration": 34})
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    runs = tmp_path / "runs"
+    fake_agent = _fake_command(tmp_path, _BATCH_AGENT)
+    with cli_running(monkeypatch, "--runs-dir", runs, "--claude-command", fake_agent,
+                     "--agent-max-budget-usd", cap) as port:
+        status, _, choices = start(port, LINK, count)
+        assert status == 422 and current(port) is None
+        assert fake_asr.calls == fake_llm.calls == transport.downloads == []
+        chosen = json.loads(choices)["pages"][1]["link"]
+        assert start(port, chosen, count)[0] == 202
+        run = finished(port)
+        assert run["status"] == ("completed" if message is None else "incomplete"), run
+        assert run["link"] == LINK + "?p=2" and run["count"] == count
+        assert run["delivered"] == delivered, run
+        assert [clip["source_range"] for clip in run["clips"]] == [
+            {"start": 2, "end": 14}, {"start": 18, "end": 30},
+        ][:delivered]
+        if message is not None:
+            assert message in run["message"]
+        assert request(port, "HEAD", run["source_preview_url"])[0] == 200
+        for index, clip in enumerate(run["clips"]):
+            status, _, saved = request(port, "GET", clip["download_url"])
+            assert status == 200
+            decode_mp4(tmp_path, f"batch-{index}.mp4", saved, 12)
+
+    assert transport.play_requests == [922] and transport.downloads == ["/922.video", "/922.audio"]
+    assert len(fake_asr.calls) == 1
+    run_dir = runs / run["id"]
+    manifest = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    job = run_dir / manifest["preparation"]["directory"]
+    agent = json.loads((job / "artifacts/agent.json").read_text(encoding="utf-8"))["agent"]
+    commands = [attempt["command"] for attempt in agent["attempts"]]
+    assert [float(cmd[cmd.index("--max-budget-usd") + 1]) for cmd in commands] == pytest.approx(
+        [cap - index * 0.011 for index in range(attempts)], abs=0.0001,
+    )
+    assert len({attempt["logs"]["stdout"] for attempt in agent["attempts"]}) == attempts
+    state = json.loads((job / "state.json").read_text(encoding="utf-8"))
+    assert state["steps"]["agent"]["cost_usd"] == pytest.approx(0.011 * attempts)
 
 
 def test_cli_fixture_mode_works_without_configured_services(tmp_path, dash_streams, monkeypatch):
