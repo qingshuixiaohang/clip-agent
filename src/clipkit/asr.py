@@ -95,7 +95,7 @@ class HttpAsrProvider:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
             raise AsrError(
-                f"ASR 接口返回 {exc.code}：{detail or exc.reason}"
+                f"ASR 接口返回 {exc.code}：{detail or exc.reason}", duration=_error_duration(detail),
             ) from exc
         except urllib.error.URLError as exc:
             raise AsrError(f"连接 ASR 接口失败：{exc.reason}") from exc
@@ -187,7 +187,7 @@ class BailianAsrProvider:
                     "duration": None,
                 }
             raise AsrError(
-                f"ASR 接口返回 {exc.code}：{detail or exc.reason}"
+                f"ASR 接口返回 {exc.code}：{detail or exc.reason}", duration=_error_duration(detail),
             ) from exc
         except urllib.error.URLError as exc:
             raise AsrError(f"连接 ASR 接口失败：{exc.reason}") from exc
@@ -596,11 +596,11 @@ def _run_transcription(
             def bill(duration: float) -> None:
                 paid.bill(job_dir, state, "transcribe", duration / 3600 * price_per_hour_usd)
 
+            admit()
             try:
                 if isinstance(provider, (HttpAsrProvider, BailianAsrProvider)):
                     raw = provider.transcribe(item["audio_path"], language=language, before_submit=admit)
                 else:
-                    admit()
                     raw = provider.transcribe(item["audio_path"], language=language)
             except AsrError as exc:
                 if exc.duration is not None:
@@ -711,6 +711,13 @@ def _load_cached_chunk(
     ):
         return raw, meta
     return None, None
+
+
+def _error_duration(body: str) -> float | None:
+    try:
+        return _reported_duration(json.loads(body))
+    except ValueError:
+        return None
 
 
 def _reported_duration(raw: object) -> float | None:

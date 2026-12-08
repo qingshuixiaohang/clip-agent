@@ -57,5 +57,7 @@ class PaidRequests:
             step = state["steps"][step_id]
             step["cost_usd"] = round(float(step.get("cost_usd") or 0) + cost, 6)
             recompute_budget(state)
-            save_state(job_dir, state)
-            self._on_spend(state["budget"]["spent_usd"])
+            try:
+                save_state(job_dir, state)
+            finally:
+                self._on_spend(state["budget"]["spent_usd"])

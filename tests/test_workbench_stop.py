@@ -1,7 +1,9 @@
+import io
 import json
 import subprocess
 import threading
 import time
+from urllib.error import HTTPError
 
 import pytest
 
@@ -236,3 +238,131 @@ def test_budget_denies_queued_paid_work_before_provider_submission(
         assert final["status"] == "incomplete" and final["reason_code"] == "budget_approval", final
         assert final["spent_usd"] == expected
         assert submitted == [0, 1, 2, 3]  # No fifth (or later) request hit either provider.
+
+
+@pytest.mark.parametrize("reject,reason,spent", [
+    (False, "budget_approval", 2.4),
+    (True, "processing_error", 0.125),
+])
+def test_workbench_books_returned_glossary_usage_without_submitting_translation(
+    tmp_path, ffmpeg_available, monkeypatch, reject, reason, spent,
+):
+    from clipkit import llm
+
+    monkeypatch.delenv("CLIPKIT_ALLOW_OVER_80", raising=False)
+    submitted = []
+
+    class LocalModel:
+        def open(self, request, *, timeout):
+            messages = json.loads(request.data)["messages"]
+            task = json.loads(messages[-1]["content"])["task"]
+            submitted.append(task)
+            assert task in {"coarse", "glossary"}, "translation crossed a closed gate"
+            reply, _ = RankedChat().complete_json(messages[0]["content"], messages[-1]["content"])
+            if task == "glossary" and reject:
+                raise HTTPError(request.full_url, 503, "offline failure", {}, io.BytesIO(
+                    b'{"error":"unavailable","usage":{"prompt_tokens":125}}',
+                ))
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": json.dumps(reply)}}],
+                "usage": {"prompt_tokens": 2400 if task == "glossary" else 0},
+            }).encode())
+
+    monkeypatch.setattr(llm, "opener_for", lambda _url: LocalModel())
+    app = Workbench(tmp_path / "runs", source=Recording(18), asr=Transcript(SCENES[:1]),
+                    llm=llm.ChatProvider("http://offline.invalid", "scripted"), select=choose_scenes()[0],
+                    llm_price_per_1m_input_usd=1000)
+    with running(app) as port:
+        assert start(port, FIXTURE_LINK, 1)[0] == 202
+        final = finished(port)
+        assert final["status"] == "incomplete" and final["reason_code"] == reason, final
+        assert final["spent_usd"] == spent
+        assert final["delivered"] == 0 and submitted == ["coarse", "glossary"]
+
+
+def test_scripted_agent_receipts_count_and_a_duplicate_retry_cannot_bypass_budget(
+    tmp_path, ffmpeg_available, monkeypatch,
+):
+    from clipkit.jobio import load_state, recompute_budget, save_state
+
+    monkeypatch.delenv("CLIPKIT_ALLOW_OVER_80", raising=False)
+    invocations = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def select(job_dir):
+        index = len(invocations)
+        invocations.append(index)
+        if index == 3:
+            entered.set()
+            if not release.wait(timeout=25):
+                raise AssertionError("离线选片替身未释放")
+        start, end, title = SCENES[min(index, 2)]
+        select_moment(job_dir, start=start, end=end, title=title, reason="scripted", evidence=[title])
+        # The selector adapter accounts for returned token usage in the prepared job.
+        state = load_state(job_dir)
+        state["steps"]["agent"] = {"cost_usd": [0.10, 0.20, 0.30, 0.90][index]}
+        recompute_budget(state)
+        save_state(job_dir, state)
+
+    class MeteredAsr(Transcript):
+        def transcribe(self, audio_path, *, language):
+            return {**super().transcribe(audio_path, language=language), "duration": 30}
+
+    class MeteredChat(RankedChat):
+        def complete_json(self, system, user):
+            raw, _ = super().complete_json(system, user)
+            return raw, {"prompt_tokens": 200}
+
+    app = Workbench(tmp_path / "runs", source=Recording(75), asr=MeteredAsr(SCENES), llm=MeteredChat(),
+                    select=select, asr_price_per_hour_usd=60, llm_price_per_1m_input_usd=1000)
+    with running(app) as port:
+        assert start(port, FIXTURE_LINK, 5)[0] == 202
+        try:
+            assert entered.wait(timeout=25), current(port)
+            live = current(port)
+            assert live["status"] == "running" and live["spent_usd"] == 1.8
+            assert live["delivered"] == 3
+        finally:
+            release.set()
+        final = finished(port)
+        assert final["status"] == "incomplete" and final["reason_code"] == "budget_approval", final
+        assert final["spent_usd"] == 2.4
+        assert invocations == [0, 1, 2, 3]
+        assert_three_deliveries_are_usable(port, final, tmp_path)
+
+
+def test_stop_during_request_preparation_prevents_http_submission(tmp_path, ffmpeg_available, monkeypatch):
+    from clipkit import llm
+
+    prepared = threading.Event()
+    release = threading.Event()
+    submitted = []
+
+    class LocalModel:
+        def open(self, request, *, timeout):
+            submitted.append(request.full_url)
+            raise AssertionError("stopped request reached the HTTP transport")
+
+    def prepare_transport(_url):
+        prepared.set()
+        if not release.wait(timeout=15):
+            raise AssertionError("离线传输替身未释放")
+        return LocalModel()
+
+    monkeypatch.setattr(llm, "opener_for", prepare_transport)
+    app = Workbench(tmp_path / "runs", source=Recording(18), asr=Transcript(SCENES[:1]),
+                    llm=llm.ChatProvider("http://offline.invalid", "scripted"), select=choose_scenes()[0])
+    with running(app) as port:
+        assert start(port, FIXTURE_LINK, 1)[0] == 202
+        try:
+            assert prepared.wait(timeout=15)
+            run = current(port)
+            stages = {stage["id"]: stage["status"] for stage in run["stages"]}
+            assert stages["coarse"] == "running"
+            assert stop(port, run["id"])[0] == 202
+        finally:
+            release.set()
+        final = finished(port)
+        assert final["status"] == "incomplete" and final["reason_code"] == "manual_stop"
+        assert final["spent_usd"] == 0.0 and submitted == []

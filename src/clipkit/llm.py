@@ -70,8 +70,13 @@ class ChatProvider:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
+            try:
+                error_payload = json.loads(detail)
+            except ValueError:
+                error_payload = None
             raise LlmError(
-                f"聊天模型接口返回 {exc.code}：{detail or exc.reason}"
+                f"聊天模型接口返回 {exc.code}：{detail or exc.reason}",
+                usage=error_payload.get("usage") if isinstance(error_payload, dict) else None,
             ) from exc
         except urllib.error.URLError as exc:
             raise LlmError(f"连接聊天模型接口失败：{exc.reason}") from exc
@@ -109,11 +114,11 @@ def billed_chat(
         paid.bill(job_dir, state, step, cost_from_usage(usage, price_in, price_out))
 
     def request(system: str, user: str) -> tuple[dict, dict]:
+        admit()
         try:
             if isinstance(provider, ChatProvider):
                 raw, usage = provider.complete_json(system, user, before_submit=admit)
             else:
-                admit()
                 raw, usage = provider.complete_json(system, user)
         except LlmError as exc:
             bill(exc.usage)

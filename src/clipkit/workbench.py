@@ -111,9 +111,7 @@ class _Run:
             if stage not in self.started:
                 return "pending"
             if stage == self.failed_stage:
-                if self.reason_code in {"manual_stop", "budget_limit", "budget_approval", "budget_estimate", "agent_budget"}:
-                    return "interrupted"
-                return "failed"
+                return "interrupted" if self.reason_code == "manual_stop" else "failed"
             if stage == self.started[-1] and self.status == "running":
                 return "running"
             return "done"
