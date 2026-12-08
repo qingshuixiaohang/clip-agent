@@ -3,10 +3,10 @@
 // The one retained interval is always in original-recording time. No preview
 // URL, edited-media time, or local file path is ever accepted as export input.
 class TrimEditor {
-  constructor({link, aiPlayer, aiResults}) {
+  constructor({submitRecording, aiPlayer, aiResults}) {
     const el = (id) => document.getElementById(id);
     Object.assign(this, {
-      link, aiPlayer, aiResults,
+      submitRecording, aiPlayer, aiResults,
       screen: el("preview-screen"), player: el("trim-player"),
       heading: el("preview-heading"), tag: el("preview-tag"), caption: el("preview-caption"),
       original: el("prepare-original"),
@@ -19,7 +19,6 @@ class TrimEditor {
       mode: "ai", connected: false, busy: false, sourcePlayable: false,
     });
     this.original.addEventListener("click", () => this.openOriginal());
-    this.link.addEventListener("input", () => this.updateControls());
     this.save.addEventListener("click", () => this.exportRange());
     this.play.addEventListener("click", () => this.togglePlay());
     this.seek.addEventListener("input", () => this.seekTo(this.seek.valueAsNumber));
@@ -52,16 +51,17 @@ class TrimEditor {
     this.player.addEventListener("timeupdate", () => this.updatePosition());
   }
 
-  sync(run, connected) {
+  sync(run, connected, pageChosen) {
     this.run = run;
     this.connected = connected;
+    this.pageChosen = pageChosen;
     this.updateControls();
   }
 
   updateControls() {
     const locked = this.busy || !this.connected;
     const valid = this.draft && this.readRange();
-    this.original.disabled = locked;
+    this.original.disabled = locked || !this.pageChosen;
     for (const button of this.aiResults.querySelectorAll("[data-trim-ai]")) button.disabled = locked;
     for (const field of [this.start, this.end, this.inPoint, this.outPoint]) field.disabled = this.busy;
     this.seek.disabled = !valid || this.busy;
@@ -71,36 +71,35 @@ class TrimEditor {
   }
 
   async openOriginal() {
-    const link = this.link.value.trim();
-    if (!link || !this.link.checkValidity()) {
-      this.link.reportValidity();
-      return;
-    }
     await this.perform("正在准备原录播，不运行 AI 选片。", async () => {
-      let source;
-      const aiOriginal = this.run?.link === link && this.run.stages.some(
-        ({id, status}) => id === "probe" && status === "done",
-      );
-      const acquiredId = this.draft?.source.link === link ? this.draft.source.id :
-        aiOriginal ? this.run.source_id : null;
-      if (acquiredId) {
-        try {
-          source = (await trimRequest(`/api/source/${acquiredId}`)).source;
-        } catch (error) {
-          if (error.status !== 404) throw error;
-        }
-      }
+      const source = await this.submitRecording((link) => this.findOrPrepareOriginal(link));
       if (!source) {
-        source = (await trimRequest("/api/source", {link})).source;
-        source = await trimWait("source", "source", source, ["queued", "preparing"]);
+        this.message(null);
+        return;
       }
-      this.loadSource(source);
+      this.loadSource(await trimWait("source", "source", source, ["queued", "preparing"]));
     });
+  }
+
+  async findOrPrepareOriginal(link) {
+    const aiOriginal = this.run?.link === link && this.run.stages.some(
+      ({id, status}) => id === "probe" && status === "done",
+    );
+    const acquiredId = this.draft?.source.link === link ? this.draft.source.id :
+      aiOriginal ? this.run.source_id : null;
+    if (acquiredId) {
+      try {
+        return (await workbenchRequest(`/api/source/${acquiredId}`)).source;
+      } catch (error) {
+        if (error.status !== 404) throw error;
+      }
+    }
+    return (await workbenchRequest("/api/source", {link})).source;
   }
 
   async openAiRange(clip, sourceId) {
     await this.perform("正在定位选片记录对应的原片区间。", async () => {
-      const {source} = await trimRequest(`/api/source/${sourceId}`);
+      const {source} = await workbenchRequest(`/api/source/${sourceId}`);
       this.loadSource(source, clip.source_range);
     });
   }
@@ -118,8 +117,9 @@ class TrimEditor {
     this.start.value = span.start;
     this.end.value = span.end;
     this.total.textContent = trimTime(duration);
-    this.origin.textContent = seed ? "来自 AI 选片记录 · 拖动两端或输入秒数，点击轨道定位。" :
-      "来自原录播 · 拖动两端或输入秒数，点击轨道定位。";
+    const page = new URL(source.link).searchParams.get("p");
+    const origin = seed ? "来自 AI 选片记录" : "来自原录播";
+    this.origin.textContent = `${origin}${page ? ` · P${page}` : ""} · 拖动两端或输入秒数，点击轨道定位。`;
     this.editor.hidden = false;
     this.paintSpan();
     this.seekTo(span.start);
@@ -244,7 +244,7 @@ class TrimEditor {
     const span = this.readRange();
     if (!span || !this.draft) return;
     await this.perform("正在准备字幕并渲染，不运行 AI 选片。", async () => {
-      let {edit} = await trimRequest("/api/trim", {source_id: this.draft.source.id, source_range: span});
+      let {edit} = await workbenchRequest("/api/trim", {source_id: this.draft.source.id, source_range: span});
       edit = await trimWait("trim", "edit", edit, ["queued", "running"]);
       if (edit.status !== "completed") throw new Error(edit.message ?? "未能生成双语成片。");
       this.showOutput(edit);
@@ -305,7 +305,7 @@ function trimTime(seconds) {
   return `${hours ? `${hours}:` : ""}${minutes}:${remainder}.${String(ms % 1000).padStart(3, "0")}`;
 }
 
-async function trimRequest(path, body) {
+async function workbenchRequest(path, body) {
   let response, data;
   try {
     response = await fetch(path, body && {
@@ -316,8 +316,9 @@ async function trimRequest(path, body) {
     throw new Error("未收到本机剪辑台的结果，请检查连接。");
   }
   if (!response.ok) {
-    const error = new Error(data.error ?? "手动剪辑请求未成功。");
+    const error = new Error(data.error ?? "剪辑台请求未成功。");
     error.status = response.status;
+    if (response.status === 422) error.pages = data.pages;
     throw error;
   }
   return data;
@@ -326,7 +327,7 @@ async function trimRequest(path, body) {
 async function trimWait(resource, key, item, pending) {
   while (pending.includes(item.status)) {
     await new Promise((resolve) => setTimeout(resolve, 350));
-    item = (await trimRequest(`/api/${resource}/${item.id}`))[key];
+    item = (await workbenchRequest(`/api/${resource}/${item.id}`))[key];
   }
   return item;
 }

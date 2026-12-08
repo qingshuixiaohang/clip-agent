@@ -39,7 +39,7 @@ def produce_batch(
     job_dir: Path,
     count: int,
     *,
-    select: Callable[[Path], None],
+    select: Callable[[Path, PaidRequests], None],
     llm: JsonChatProvider,
     price_per_1m_input_usd: float,
     price_per_1m_output_usd: float,
@@ -78,7 +78,7 @@ def produce_batch(
 
 def _select_next(
     job_dir: Path, count: int, delivered: list[dict], source_fingerprint: str,
-    candidates: dict[str, dict], select: Callable[[Path], None], paid: PaidRequests,
+    candidates: dict[str, dict], select: Callable[[Path, PaidRequests], None], paid: PaidRequests,
 ) -> dict:
     retry_reason = None
     # Allow one correction for a repeated moment; never loop indefinitely to fill the count.
@@ -104,7 +104,7 @@ def _select_next(
             save_state(job_dir, state)
         paid.admit(state, "启动选片 Agent")
         try:
-            select(job_dir)
+            select(job_dir, paid)
         finally:
             paid.observe_spend(load_state(job_dir))
         selected = _read_selection(job_dir, source_fingerprint, candidates)

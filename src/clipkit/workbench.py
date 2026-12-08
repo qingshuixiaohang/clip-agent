@@ -6,10 +6,10 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
-from .asr import TRANSCRIPT_PATH, AsrProvider
+from .asr import DEFAULT_ASR_WORKERS, TRANSCRIPT_PATH, AsrProvider
 from .coarse import CANDIDATES_PATH
 from .errors import BudgetExceeded, ClipkitError, WorkStopped
 from .jobio import load_job, read_json, write_json
@@ -18,7 +18,7 @@ from .media import managed_media_file as _managed_file
 from .paid_requests import PaidRequests
 from .prepare import prepare_job
 from .workbench_batch import BatchIncomplete, produce_batch
-from .workbench_history import ACTIVE, RunHistory, clip_urls
+from .workbench_history import ACTIVE, RunHistory, clip_urls, source_url
 from .workbench_trim import UnknownTrim, WorkbenchTrim
 
 STAGES = (
@@ -26,7 +26,7 @@ STAGES = (
     "translate", "subtitles", "render", "check",
 )
 LOGGER = logging.getLogger(__name__)
-_MANUAL_STOP = "手动停止。已发出的请求仍可能计费；已交付的成片已保留。"
+_MANUAL_STOP = "手动停止。已发出的请求和已启动的选片 Agent 仍可能计费；已交付的成片已保留。"
 
 
 @dataclass(frozen=True)
@@ -36,13 +36,39 @@ class SourceRef:
     page: int
 
 
+class RecordingError(ClipkitError):
+    """A source adapter's display-safe error, not an upstream message."""
+
+
+@dataclass(frozen=True)
+class SourcePage:
+    page: int
+    title: str
+    link: str
+
+
+class PageChoiceRequired(RecordingError):
+    def __init__(self, pages: tuple[SourcePage, ...]):
+        super().__init__("此录播有多个分 P，请选择一 P。")
+        self.pages = pages
+
+
 class RecordingSource(Protocol):
     def resolve(self, link: str) -> SourceRef | None:
-        """Validate and canonicalize the link locally; don't fetch in the request."""
+        """Resolve one recording using only validation and bounded metadata I/O."""
         ...
 
     def acquire(self, source: SourceRef, destination: Path) -> None:
         """Materialize the recording at the destination owned by the run."""
+        ...
+
+
+@runtime_checkable
+class GuardedRecordingSource(RecordingSource, Protocol):
+    def acquire_with_admission(
+        self, source: SourceRef, destination: Path, admit_work: Callable[[], None],
+    ) -> None:
+        """Check admission separately before starting each request or process."""
         ...
 
 
@@ -100,6 +126,7 @@ class _Run:
     message: str | None = None
     reason_code: str | None = None
     spent_usd: float = 0.0
+    source_ready: bool = False
     failed_stage: str | None = None
 
     def admit_work(self) -> None:
@@ -120,6 +147,7 @@ class _Run:
         return {
             "id": self.id,
             "source_id": self.source_id,
+            "source_preview_url": source_url(self.id, self.source_id) if self.source_ready else None,
             "link": self.source.link,
             "status": self.status,
             "count": self.count,
@@ -140,18 +168,28 @@ class Workbench:
         source: RecordingSource,
         asr: AsrProvider,
         llm: JsonChatProvider,
-        select: Callable[[Path], None],
+        select: Callable[[Path], None] | None = None,
+        select_paid: Callable[[Path, PaidRequests], None] | None = None,
         fixture_link: str | None = None,
         asr_price_per_hour_usd: float = 0.0,
         llm_price_per_1m_input_usd: float = 0.0,
         llm_price_per_1m_output_usd: float = 0.0,
+        asr_workers: int = DEFAULT_ASR_WORKERS,
+        language: str = "ja",
     ):
         self.runs_dir = runs_dir.resolve()
+        self._asr_workers = asr_workers
+        self._language = language
         self.fixture_link = fixture_link
         self._source = source
         self._asr = asr
         self._llm = llm
-        self._select = select
+        if select is not None and select_paid is None:
+            self._select = lambda job_dir, _paid: select(job_dir)
+        elif select is None and select_paid is not None:
+            self._select = select_paid
+        else:
+            raise ValueError("Provide exactly one Workbench selector")
         self._asr_price = asr_price_per_hour_usd
         self._llm_price_in = llm_price_per_1m_input_usd
         self._llm_price_out = llm_price_per_1m_output_usd
@@ -197,15 +235,33 @@ class Workbench:
                 self.trim.restore_source(self.runs_dir / run["id"], source_id, run["link"])
                 return self.trim.source(source_id)
 
+    def _resolve_recording(self, link: object) -> SourceRef:
+        # Both ways of opening an original must resolve an explicit page before
+        # creating a job or acquiring any media.
+        try:
+            source = self._source.resolve(link.strip()) if isinstance(link, str) else None
+        except PageChoiceRequired:
+            raise
+        except RecordingError as exc:
+            raise InvalidRun(str(exc)) from exc
+        except Exception:
+            LOGGER.exception("无法解析录播来源")
+            raise InvalidRun("无法读取录播信息，请稍后重试。") from None
+        if source is None:
+            raise InvalidRun("此录播链接不可用于剪辑台。")
+        return source
+
+    def prepare_source(self, link: object) -> dict:
+        return self.trim.prepare_source(self._resolve_recording(link))
+
     def start(self, link: object, count: object) -> dict:
         if type(count) is not int or not 1 <= count <= 10:
             raise InvalidRun("指定成片数须为 1–10 的整数。")
-        source = self._source.resolve(link.strip()) if isinstance(link, str) else None
-        if source is None:
-            raise InvalidRun("当前只支持页面提供的 B 站测试录播链接。")
         with self._lock:
-            if self._current and self._current.status in ACTIVE:
-                raise BusyRun("已有一键剪正在处理，请等待本次任务结束。")
+            self._ensure_idle()
+        source = self._resolve_recording(link)
+        with self._lock:
+            self._ensure_idle()
             run = _Run(uuid4().hex, source, count)
             try:
                 self._history.record(run.snapshot())
@@ -225,7 +281,7 @@ class Workbench:
                 raise BusyRun("此任务已不在处理，未停止其他任务。")
             if run.reason_code != "manual_stop":
                 run.reason_code = "manual_stop"
-                run.message = "正在停止；已发出的请求仍可能计费，待返回后更新已计花费。"
+                run.message = "正在停止；已发出的请求和已启动的选片 Agent 仍可能计费，返回用量后会更新已计花费。"
                 try:
                     self._history.record(run.snapshot())
                 except OSError as exc:
@@ -233,11 +289,30 @@ class Workbench:
                     raise RunStorageError("已收到停止请求，但无法保存停止状态。") from exc
             return run.snapshot()
 
+    def _ensure_idle(self) -> None:
+        if self._current and self._current.status in ACTIVE:
+            raise BusyRun("已有一键剪正在处理，请等待本次任务结束。")
+
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
         with self._lock:
             path = self._history.media_path(run_id, clip_id)
         if path is None:
             path = self.trim.media_file(run_id, clip_id)
+        return self._available_media(path, run_id)
+
+    def source_path(self, run_id: str, source_id: str) -> Path | None:
+        try:
+            return self.trim.source_file(run_id, source_id)
+        except UnknownTrim:
+            # One-click can expose the downloaded original before probe, and
+            # old history retains its registered preview before trim attaches it.
+            with self._lock:
+                run = self._history.get(run_id)
+            if run and run["source_id"] == source_id and run.get("source_preview_url") == source_url(run_id, source_id):
+                return self._available_media(self.runs_dir / run_id / "source.mp4", run_id)
+            return None
+
+    def _available_media(self, path: Path | None, run_id: str) -> Path | None:
         if path is None:
             return None
         try:
@@ -246,6 +321,10 @@ class Workbench:
             return None
 
     def _process(self, run: _Run) -> None:
+        def admit_work() -> None:
+            with self._lock:
+                run.admit_work()
+
         def enter_stage(stage: str) -> None:
             with self._lock:
                 run.admit_work()
@@ -266,7 +345,10 @@ class Workbench:
             enter_stage("source")
             run_dir = self.runs_dir / run.id
             source_path = run_dir / "source.mp4"
-            self._source.acquire(run.source, source_path)
+            if isinstance(self._source, GuardedRecordingSource):
+                self._source.acquire_with_admission(run.source, source_path, admit_work)
+            else:
+                self._source.acquire(run.source, source_path)
             _managed_file(source_path, run_dir)
             journal = run_dir / "run.json"
             manifest = {
@@ -285,12 +367,16 @@ class Workbench:
                 },
             }
             write_json(journal, manifest)
+            with self._lock:
+                run.source_ready = True
+                run.admit_work()
 
             prepared = prepare_job(
                 source_path, run_dir / "jobs", asr_provider=self._asr,
                 llm_provider=self._llm, on_stage=enter_stage, coarse_top=None,
                 on_probe=lambda probe: self.trim.attach_source(run_dir, run.source_id, run.source.link, probe),
                 asr_price_per_hour_usd=self._asr_price,
+                asr_workers=self._asr_workers, language=self._language,
                 llm_price_per_1m_input_usd=self._llm_price_in,
                 llm_price_per_1m_output_usd=self._llm_price_out,
                 paid=paid,
@@ -313,12 +399,14 @@ class Workbench:
             def record_selection(selected: dict) -> str:
                 selection_id = uuid4().hex
                 record = selection_dir(selection_id) / "selection.json"
-                write_json(record, selected)
-                entry = {"id": selection_id, "source_id": run.source_id,
-                         "record": record.relative_to(run_dir).as_posix()}
-                manifest["selections"].append(entry)
-                manifest.setdefault("selection", entry)  # First record for single-clip readers.
-                write_json(journal, manifest)
+                with self._lock:
+                    run.admit_work()
+                    write_json(record, selected)
+                    entry = {"id": selection_id, "source_id": run.source_id,
+                             "record": record.relative_to(run_dir).as_posix()}
+                    manifest["selections"].append(entry)
+                    manifest.setdefault("selection", entry)  # First record for single-clip readers.
+                    write_json(journal, manifest)
                 return selection_id
 
             def record_delivery(selection_id: str, result: dict) -> None:
@@ -365,6 +453,8 @@ class Workbench:
                        reason_code=exc.reason_code)
         except WorkStopped:
             self._fail(run, _MANUAL_STOP)
+        except RecordingError as exc:
+            self._fail(run, str(exc))
         except Exception:
             LOGGER.exception("剪辑台任务 %s 在 %s 阶段失败", run.id, run.started[-1] if run.started else "queued")
             self._fail(run, "此阶段处理失败，未交齐指定成片数。可在启动剪辑台的终端查看详细信息。")

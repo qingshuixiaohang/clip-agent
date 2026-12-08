@@ -4,7 +4,7 @@ import logging
 import math
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -15,6 +15,7 @@ from .jobio import load_job, read_json, write_json
 from .jobs import run_job
 from .llm import JsonChatProvider
 from .media import managed_media_file
+from .workbench_history import source_url
 from .workbench_trim_render import MissingSubtitles, render_trim
 
 if TYPE_CHECKING:
@@ -40,7 +41,6 @@ class _Original:
     directory: Path
     id: str
     link: str
-    media_id: str = field(default_factory=lambda: uuid4().hex)
     status: str = "queued"
     job_dir: Path | None = None
     duration: float | None = None
@@ -58,7 +58,7 @@ class _Original:
             "link": self.link,
             "status": self.status,
             "duration_seconds": self.duration if ready else None,
-            "preview_url": f"/media/{self.directory.name}/{self.media_id}.mp4" if ready else None,
+            "preview_url": source_url(self.directory.name, self.id) if ready else None,
             "message": self.message,
         }
 
@@ -124,17 +124,14 @@ class WorkbenchTrim:
         self._lock = threading.Lock()
         self._originals: dict[str, _Original] = {}
         self._edits: dict[str, _Edit] = {}
-        self._media: dict[tuple[str, str], Path | _Original] = {}
+        self._media: dict[tuple[str, str], Path] = {}
         self._active: _Original | _Edit | None = None
 
     def _ensure_idle(self) -> None:
         if self._active and self._active.status in {"queued", "preparing", "running"}:
             raise BusyTrim("已有手动剪辑操作正在处理。")
 
-    def prepare_source(self, link: object) -> dict:
-        ref = self._source.resolve(link.strip()) if isinstance(link, str) else None
-        if ref is None:
-            raise InvalidTrim("此录播链接不可用于剪辑台。")
+    def prepare_source(self, ref: "SourceRef") -> dict:
         with self._lock:
             self._ensure_idle()
             original = _Original(self._runs_dir / uuid4().hex, uuid4().hex, ref.link)
@@ -206,12 +203,18 @@ class WorkbenchTrim:
                 raise UnknownTrim("找不到手动成片。")
             return edit.snapshot()
 
+    def source_file(self, directory_id: str, source_id: str) -> Path | None:
+        with self._lock:
+            original = self._originals.get(source_id)
+            if original is None:
+                raise UnknownTrim("找不到原录播。")
+            if original.directory.name != directory_id or original.status != "ready":
+                return None
+            return original.path if self._available(original) else None
+
     def media_file(self, directory_id: str, media_id: str) -> Path | None:
         with self._lock:
-            media = self._media.get((directory_id, media_id))
-        if isinstance(media, _Original):
-            return media.path if self._available(media) else None
-        return media
+            return self._media.get((directory_id, media_id))
 
     def _acquire(self, original: _Original, ref: "SourceRef") -> None:
         with self._lock:
@@ -242,7 +245,6 @@ class WorkbenchTrim:
             original.job_dir = job_dir
             original.duration = duration
             original.status = "ready"
-            self._media[original.directory.name, original.media_id] = original
 
     @staticmethod
     def _available(original: _Original) -> bool:

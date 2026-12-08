@@ -18,7 +18,7 @@
         <span class="brand-icon" aria-hidden="true">▷</span>
         <span><span class="product-name">剪辑台</span><span class="product-caption">CLIP AGENT / WORKBENCH</span></span>
       </div>
-      <span class="badge"><span class="dot" aria-hidden="true"></span> 本机 · 测试模式</span>
+      <span class="badge"><span class="dot" aria-hidden="true"></span> <span id="source-mode">本机 · 公开录播</span></span>
     </div>
   </header>
   <main class="workbench">
@@ -47,7 +47,11 @@
         <label for="link">B 站录播链接</label>
         <div class="source-field">
           <input id="link" type="url" required placeholder="https://www.bilibili.com/video/…" autocomplete="off" spellcheck="false" maxlength="512">
-          <button id="fill-fixture" class="link-button" type="button" disabled>填入测试链接</button>
+          <button id="fill-fixture" class="link-button" type="button" hidden disabled>填入测试链接</button>
+        </div>
+        <div id="page-picker" hidden>
+          <label for="source-page">选择要下载的一 P</label>
+          <select id="source-page" required disabled></select>
         </div>
         <div class="submit-row">
           <div class="count-field">
@@ -57,13 +61,13 @@
           <button id="start" class="primary" type="submit" disabled>一键剪</button>
           <button id="stop-run" class="stop-run" type="button" hidden disabled>停止</button>
         </div>
-        <p class="fixture-note">测试链接不会联网。使用合成音画和固定双语台词。</p>
+        <p class="fixture-note" id="source-note">仅下载选中的公开分 P，下载完成后才开始付费备料。请仅使用有权处理的录播。</p>
         <p id="request-error" class="error" role="alert" hidden></p>
       </form>
       <div class="progress">
         <div class="progress-heading"><h3>处理阶段</h3><span id="run-status" role="status">就绪</span></div>
         <p id="run-spend" class="panel-foot run-spend">已计花费：—</p>
-        <p class="fixture-note">按可取得的用量和配置单价计入；已发出的请求仍可能计费。</p>
+        <p class="fixture-note">按可取得的用量和配置单价计入；已发出的请求和已启动的选片 Agent 仍可能计费。</p>
         <ol id="stages" class="stages" aria-label="处理阶段"></ol>
       </div>
     </section>

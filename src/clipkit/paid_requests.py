@@ -1,8 +1,8 @@
 """Workbench admission and receipts; CLI stages can still run without a live run."""
 
 import math
-from collections.abc import Callable
-from contextlib import AbstractContextManager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 
 from .errors import BudgetExceeded, ClipkitError
@@ -23,8 +23,13 @@ class PaidRequests:
         self._blocked: tuple[str, str] | None = None
 
     def admit(self, state: dict, note: str, *, estimated_usd: float = 0.0) -> None:
-        # Workers call this at the provider boundary, not when futures are queued.
-        # The same lock serializes a stop request, admission, and usage settlement.
+        with self.admission(state, note, estimated_usd=estimated_usd):
+            pass
+
+    @contextmanager
+    def admission(self, state: dict, note: str, *, estimated_usd: float = 0.0) -> Iterator[None]:
+        # Serialize admission with Stop and settlement. A caller can keep this
+        # lock through a process launch, but must release it before waiting.
         with self._lock:
             self._admit_work()
             if self._blocked is not None:
@@ -41,6 +46,7 @@ class PaidRequests:
             except BudgetExceeded as exc:
                 self._blocked = str(exc), exc.reason_code
                 raise
+            yield
 
     def observe_spend(self, state: dict) -> None:
         # Selection runs out of process and records its usage in the prepared job.
