@@ -1,7 +1,9 @@
 import argparse
 import json
+import math
 import os
 import sys
+from functools import partial
 from pathlib import Path
 
 from . import __version__
@@ -107,6 +109,29 @@ def _add_llm_args(parser: argparse.ArgumentParser) -> None:
         "--llm-price-per-1m-output-usd",
         type=float,
         default=_env_float("CLIPKIT_LLM_PRICE_OUTPUT_PER_1M_USD"),
+    )
+
+
+def _add_agent_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--claude-command", default=os.environ.get("CLIPKIT_CLAUDE_COMMAND") or "claude",
+        help="Claude Code 可执行文件，默认 claude",
+    )
+    parser.add_argument("--model", default=os.environ.get("CLIPKIT_AGENT_MODEL") or DEFAULT_MODEL)
+    parser.add_argument(
+        "--agent-price-per-1m-input-usd", type=float,
+        default=_env_float_optional("CLIPKIT_AGENT_PRICE_INPUT_PER_1M_USD"),
+        help="选片 Agent 的输入单价（美元/百万 token），默认跟随 LLM 单价",
+    )
+    parser.add_argument(
+        "--agent-price-per-1m-output-usd", type=float,
+        default=_env_float_optional("CLIPKIT_AGENT_PRICE_OUTPUT_PER_1M_USD"),
+        help="选片 Agent 的输出单价（美元/百万 token），默认跟随 LLM 单价",
+    )
+    parser.add_argument("--timeout", type=float, default=3600.0)
+    parser.add_argument(
+        "--agent-max-budget-usd", type=float, default=None,
+        help="选片 Agent 的花费上限；默认用剩余预算的 80%%",
     )
 
 
@@ -353,27 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_COARSE_WORKERS,
         help="并行粗筛的批次数，默认 4",
     )
-    agent.add_argument(
-        "--claude-command",
-        default=os.environ.get("CLIPKIT_CLAUDE_COMMAND") or "claude",
-        help="Claude Code 可执行文件，默认 claude",
-    )
-    agent.add_argument(
-        "--model",
-        default=os.environ.get("CLIPKIT_AGENT_MODEL") or DEFAULT_MODEL,
-    )
-    agent.add_argument(
-        "--agent-price-per-1m-input-usd",
-        type=float,
-        default=_env_float_optional("CLIPKIT_AGENT_PRICE_INPUT_PER_1M_USD"),
-        help="选片 Agent 的输入单价（美元/百万 token），默认跟随 LLM 单价",
-    )
-    agent.add_argument(
-        "--agent-price-per-1m-output-usd",
-        type=float,
-        default=_env_float_optional("CLIPKIT_AGENT_PRICE_OUTPUT_PER_1M_USD"),
-        help="选片 Agent 的输出单价（美元/百万 token），默认跟随 LLM 单价",
-    )
+    _add_agent_args(agent)
     agent.add_argument(
         "--claude-arg",
         action="append",
@@ -381,18 +386,15 @@ def build_parser() -> argparse.ArgumentParser:
         dest="claude_args",
         help="额外传给 Claude Code 的参数，可重复",
     )
-    agent.add_argument("--timeout", type=float, default=3600.0)
-    agent.add_argument(
-        "--agent-max-budget-usd",
-        type=float,
-        default=None,
-        help="选片 Agent 的花费上限；默认用剩余预算的 80%%",
-    )
     agent.add_argument("--json", action="store_true", dest="as_json")
 
-    workbench = sub.add_parser("workbench", help="打开本机剪辑台（离线测试来源）")
+    workbench = sub.add_parser("workbench", help="打开本机剪辑台（B 站公开录播）")
     workbench.add_argument("--port", type=int, default=8765)
     workbench.add_argument("--runs-dir", type=Path, default=Path("data/workbench"))
+    workbench.add_argument("--fixture", action="store_true", help="只用离线测试录播和模型替身，不联网")
+    _add_asr_args(workbench)
+    _add_llm_args(workbench)
+    _add_agent_args(workbench)
 
     doctor_cmd = sub.add_parser("doctor", help="检查 FFmpeg、依赖和模型配置")
     doctor_cmd.add_argument("--json", action="store_true", dest="as_json")
@@ -460,11 +462,11 @@ def _cmd_workbench(args) -> int:
 
     if not 0 <= args.port <= 65535:
         raise ClipkitError("端口必须在 0 到 65535 之间")
+    workbench = fixture_workbench(args.runs_dir) if args.fixture else _live_workbench(args)
+    mode = "离线测试" if args.fixture else "公开录播"
     try:
-        with fixture_workbench(args.runs_dir) as workbench, create_server(
-            workbench, port=args.port
-        ) as server:
-            print(f"剪辑台（离线测试）：http://127.0.0.1:{server.server_port}/", flush=True)
+        with workbench, create_server(workbench, port=args.port) as server:
+            print(f"剪辑台（{mode}）：http://127.0.0.1:{server.server_port}/", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:
@@ -472,6 +474,41 @@ def _cmd_workbench(args) -> int:
     except OSError as exc:
         raise ClipkitError(f"无法启动本机剪辑台：{exc}") from exc
     return 0
+
+
+def _live_workbench(args):
+    from .agent import select_with_agent
+    from .bilibili import BilibiliSource
+    from .workbench import Workbench
+
+    asr, llm = _asr_provider(args), _chat_provider(args)
+    asr_price = args.asr_price_per_hour_usd
+    llm_in, llm_out = args.llm_price_per_1m_input_usd, args.llm_price_per_1m_output_usd
+    agent_in = args.agent_price_per_1m_input_usd
+    agent_out = args.agent_price_per_1m_output_usd
+    agent_in = llm_in if agent_in is None else agent_in
+    agent_out = llm_out if agent_out is None else agent_out
+    rates = (asr_price, llm_in, llm_out, agent_in, agent_out)
+    if (not all(math.isfinite(rate) and rate >= 0 for rate in rates) or asr_price <= 0
+            or llm_in + llm_out <= 0):
+        raise ClipkitError("请配置实际的 ASR、LLM 单价，确保剪辑台能执行预算保护；离线测试请用 --fixture")
+    if (not math.isfinite(args.timeout) or args.timeout <= 0 or args.asr_workers < 1
+            or (args.agent_max_budget_usd is not None and (
+                not math.isfinite(args.agent_max_budget_usd) or args.agent_max_budget_usd <= 0.01
+            ))):
+        raise ClipkitError("Agent 的超时时间必须大于 0，Agent 预算必须大于 $0.01，ASR 并行数至少为 1")
+    return Workbench(
+        args.runs_dir, source=BilibiliSource(), asr=asr, llm=llm,
+        asr_workers=args.asr_workers, language=args.language,
+        asr_price_per_hour_usd=asr_price,
+        llm_price_per_1m_input_usd=llm_in, llm_price_per_1m_output_usd=llm_out,
+        select=partial(
+            select_with_agent, claude_command=args.claude_command, model=args.model,
+            price_in=agent_in, price_out=agent_out, timeout=args.timeout,
+            max_budget_usd=args.agent_max_budget_usd,
+            provider_key_names=(args.asr_api_key_env, args.llm_api_key_env),
+        ),
+    )
 
 
 def _cmd_run(args) -> int:

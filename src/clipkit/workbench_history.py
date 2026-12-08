@@ -30,6 +30,10 @@ def clip_urls(run_id: str, clip_id: str) -> dict[str, str]:
     return {"preview_url": url, "download_url": f"{url}/download"}
 
 
+def source_url(run_id: str, source_id: str) -> str:
+    return f"/media/{run_id}/source/{source_id}.mp4"
+
+
 class RunHistory:
     def __init__(self, runs_dir: Path):
         self._runs_dir = runs_dir
@@ -110,6 +114,10 @@ def _load(journal: Path) -> _Entry:
         raise ValueError("任务记录不完整")
     created_at = data["created_at"]
     datetime.fromisoformat(created_at)
+    if run.get("source_preview_url") is not None:
+        source_id = run["source_id"]
+        if not _ID.fullmatch(source_id) or run["source_preview_url"] != source_url(run_id, source_id):
+            raise ValueError("无效的录播登记")
     media = {}
     for clip in run["clips"]:
         clip_id = clip["id"]
