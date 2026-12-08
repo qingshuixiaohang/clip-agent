@@ -18,7 +18,7 @@ const stageStatus = {
   pending: "待处理", running: "处理中", done: "已完成", failed: "失败", interrupted: "已中断",
 };
 const runStatus = {
-  queued: "已提交", running: "处理中", completed: "已完成", incomplete: "未完成", no_clip: "整场不剪",
+  queued: "已提交", running: "处理中", completed: "已完成", incomplete: "未完成",
 };
 const stageItems = new Map(Object.entries(labels).map(([id, label]) => {
   const row = document.createElement("li");
@@ -36,7 +36,59 @@ let submitting = false;
 let current;
 let clipId = null;
 let sourceUrl = null;
+const clipRows = new Map();
 const runHistory = createRunHistory((run) => renderResults(run ?? current, Boolean(run)), runStatus);
+
+function previewClip(clip) {
+  if (clip && clip.id !== clipId) {
+    player.src = clip.preview_url;
+  } else if (!clip && clipId) {
+    player.removeAttribute("src");
+    player.load();
+  }
+  clipId = clip?.id ?? null;
+  player.hidden = !clip;
+  $("placeholder").hidden = Boolean(clip);
+  for (const [id, {button}] of clipRows) {
+    button.setAttribute("aria-pressed", String(id === clipId));
+  }
+}
+
+function renderClips(clips) {
+  const list = $("result");
+  const ids = new Set(clips.map((clip) => clip.id));
+  for (const [id, {row}] of clipRows) {
+    if (ids.has(id)) continue;
+    row.remove();
+    clipRows.delete(id);
+  }
+  for (const clip of clips) {
+    if (clipRows.has(clip.id)) continue;
+    const row = document.createElement("li");
+    row.className = "result-item";
+    const info = document.createElement("div");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "clip-title clip-preview";
+    button.textContent = clip.title;
+    button.setAttribute("aria-label", `预览：${clip.title}`);
+    button.addEventListener("click", () => previewClip(clip));
+    const detail = document.createElement("small");
+    const {start, end} = clip.source_range;
+    detail.textContent = `自检通过 · ${Number(clip.duration_seconds).toFixed(1)} 秒 · 原片 ${start}–${end} 秒`;
+    info.append(button, detail);
+    const download = document.createElement("a");
+    download.className = "download";
+    download.textContent = "保存 MP4";
+    download.href = clip.download_url;
+    download.setAttribute("aria-label", `保存 MP4：${clip.title}`);
+    row.append(info, download);
+    list.append(row);
+    clipRows.set(clip.id, {row, button});
+  }
+  list.hidden = clips.length === 0;
+  previewClip(clips.find((clip) => clip.id === clipId) ?? clips[0]);
+}
 
 function syncForm() {
   const active = current && (current.status === "queued" || current.status === "running");
@@ -76,7 +128,7 @@ function render(run) {
   }
   current = run;
   const stage = run?.stages.find((item) => item.status === "running");
-  $("run-status").textContent = stage ? labels[stage.id] : (runStatus[run?.status] || "就绪");
+  $("run-status").textContent = stage ? labels[stage.id] : (statusLabel(run) || "就绪");
   $("run-status").dataset.status = run?.status || "idle";
   const byId = new Map(run?.stages.map(({id, status}) => [id, status]));
   for (const [id, {row, status}] of stageItems) {
@@ -85,6 +137,12 @@ function render(run) {
   }
   if (!runHistory.viewing) renderResults(run);
   syncForm();
+}
+
+function statusLabel(run) {
+  return run?.status === "incomplete"
+    ? `未完成 · ${run.delivered}/${run.count}`
+    : runStatus[run?.status];
 }
 
 function renderResults(run, historical = false) {
@@ -99,31 +157,17 @@ function renderResults(run, historical = false) {
     }
   }
   sourceUrl = originalUrl;
-  const clip = run?.clips[0];
+  const clips = run?.clips ?? [];
   const stage = run?.stages.find((item) => item.status === "running");
   $("results-heading").textContent = historical ? "历史成片" : "成片";
   $("result-context").hidden = !historical;
-  $("result-context").textContent = historical ? `任务 ${run.id.slice(0, 8)} · ${runStatus[run.status]}` : "";
-  $("delivery-count").textContent = `${run?.delivered ?? 0} / ${run?.count ?? 1}`;
-  $("placeholder").hidden = Boolean(clip);
-  $("preview-hint").textContent = stage ? labels[stage.id] : (runStatus[run?.status] || "等待成片");
-  player.hidden = !clip;
-  $("result").hidden = !clip;
-  $("result-message").hidden = Boolean(clip) && !run?.message;
+  $("result-context").textContent = historical ? `任务 ${run.id.slice(0, 8)} · ${statusLabel(run)}` : "";
+  $("delivery-count").textContent = `${run?.delivered ?? 0} / ${run?.count ?? count.defaultValue}`;
+  $("preview-hint").textContent = stage ? labels[stage.id] : (statusLabel(run) || "等待成片");
+  $("result-message").hidden = !run?.message && clips.length > 0;
   $("result-message").textContent = run?.message || (run ? "通过自检后显示成片。" : "暂无成片。");
   $("result-message").classList.toggle("error", run?.status === "incomplete");
-  if (clip && clip.id !== clipId) {
-    player.src = clip.preview_url;
-    $("clip-title").textContent = clip.title;
-    const {start, end} = clip.source_range;
-    $("clip-detail").textContent = `自检通过 · ${Number(clip.duration_seconds).toFixed(1)} 秒 · 原片 ${start}–${end} 秒`;
-    $("download").href = clip.download_url;
-  } else if (!clip && clipId) {
-    player.removeAttribute("src");
-    player.load();
-    $("download").removeAttribute("href");
-  }
-  clipId = clip?.id ?? null;
+  renderClips(clips);
 }
 
 let requestVersion = 0;

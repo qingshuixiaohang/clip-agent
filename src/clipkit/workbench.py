@@ -11,31 +11,17 @@ from uuid import uuid4
 
 from .asr import DEFAULT_ASR_WORKERS, TRANSCRIPT_PATH, AsrProvider
 from .coarse import CANDIDATES_PATH
-from .errors import ClipkitError
-from .jobio import load_job, load_state, read_json, write_json
+from .errors import BudgetExceeded, ClipkitError
+from .jobio import load_job, read_json, write_json
 from .llm import JsonChatProvider
 from .prepare import prepare_job
-from .produce import produce_job
-from .selection import SELECTION_PATH
+from .workbench_batch import BatchIncomplete, produce_batch
 from .workbench_history import ACTIVE, RunHistory, clip_urls, source_url
 
 STAGES = (
     "source", "probe", "audio", "transcribe", "coarse", "select",
     "translate", "subtitles", "render", "check",
 )
-_CHECK_LABELS = {
-    "output_exists": "成片文件缺失",
-    "video_readable": "无法读取成片",
-    "video_stream": "缺少画面",
-    "audio_stream": "缺少音轨",
-    "duration": "时长不符",
-    "source_format": "分辨率或帧率不符",
-    "av_sync": "音画时长不一致",
-    "audio_level": "无法读取音量或音量过低",
-    "black_frames": "黑屏检查未通过",
-    "subtitle_files": "字幕文件不全",
-    "subtitle_limits": "字幕排版未达标",
-}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -114,44 +100,38 @@ class _Clip:
 class _Run:
     id: str
     source: SourceRef
+    count: int
     source_id: str = field(default_factory=lambda: uuid4().hex)
     status: str = "queued"
     started: list[str] = field(default_factory=list)
-    clip: _Clip | None = None
+    clips: list[_Clip] = field(default_factory=list)
     message: str | None = None
     source_ready: bool = False
+    failed_stage: str | None = None
 
     def snapshot(self) -> dict:
         def stage_status(stage: str) -> str:
             if stage not in self.started:
                 return "pending"
-            if stage == self.started[-1]:
-                if self.status == "running":
-                    return "running"
-                if self.status == "incomplete":
-                    return "failed"
+            if stage == self.failed_stage:
+                return "failed"
+            if stage == self.started[-1] and self.status == "running":
+                return "running"
             return "done"
 
-        clips = [self.clip.payload(self.id)] if self.clip else []
+        clips = [clip.payload(self.id) for clip in self.clips]
         return {
             "id": self.id,
             "source_id": self.source_id,
             "source_preview_url": source_url(self.id, self.source_id) if self.source_ready else None,
             "link": self.source.link,
             "status": self.status,
-            "count": 1,
+            "count": self.count,
             "delivered": len(clips),
             "stages": [{"id": stage, "status": stage_status(stage)} for stage in STAGES],
             "clips": clips,
             "message": self.message,
         }
-
-
-@dataclass(frozen=True)
-class ModelPrices:
-    asr_per_hour: float = 0.0
-    chat_input_per_1m: float = 0.0
-    chat_output_per_1m: float = 0.0
 
 
 class Workbench:
@@ -164,12 +144,13 @@ class Workbench:
         llm: JsonChatProvider,
         select: Callable[[Path], None],
         fixture_link: str | None = None,
-        prices: ModelPrices = ModelPrices(),
+        asr_price_per_hour_usd: float = 0.0,
+        llm_price_per_1m_input_usd: float = 0.0,
+        llm_price_per_1m_output_usd: float = 0.0,
         asr_workers: int = DEFAULT_ASR_WORKERS,
         language: str = "ja",
     ):
         self.runs_dir = runs_dir.resolve()
-        self._prices = prices
         self._asr_workers = asr_workers
         self._language = language
         self.fixture_link = fixture_link
@@ -177,6 +158,9 @@ class Workbench:
         self._asr = asr
         self._llm = llm
         self._select = select
+        self._asr_price = asr_price_per_hour_usd
+        self._llm_price_in = llm_price_per_1m_input_usd
+        self._llm_price_out = llm_price_per_1m_output_usd
         self._lock = threading.Lock()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipkit-workbench")
         self._current: _Run | None = None
@@ -205,8 +189,8 @@ class Workbench:
             return self._history.get(run_id)
 
     def start(self, link: object, count: object) -> dict:
-        if type(count) is not int or count != 1:
-            raise InvalidRun("当前只支持指定成片数为 1。")
+        if type(count) is not int or not 1 <= count <= 10:
+            raise InvalidRun("指定成片数须为 1–10 的整数。")
         with self._lock:
             self._ensure_idle()
         try:
@@ -222,7 +206,7 @@ class Workbench:
             raise InvalidRun("当前只支持页面提供的 B 站测试录播链接。")
         with self._lock:
             self._ensure_idle()
-            run = _Run(uuid4().hex, source)
+            run = _Run(uuid4().hex, source, count)
             try:
                 self._history.record(run.snapshot())
             except OSError as exc:
@@ -260,6 +244,8 @@ class Workbench:
         def enter_stage(stage: str) -> None:
             with self._lock:
                 run.status = "running"
+                if stage == "select" and stage in run.started:
+                    del run.started[run.started.index(stage):]
                 run.started.append(stage)
                 self._history.record(run.snapshot())
 
@@ -273,6 +259,9 @@ class Workbench:
             manifest = {
                 "schema_version": 1,
                 "run_id": run.id,
+                "count": run.count,
+                "selections": [],
+                "clips": [],
                 "source": {
                     "id": run.source_id,
                     "platform": "bilibili",
@@ -288,11 +277,11 @@ class Workbench:
 
             prepared = prepare_job(
                 source_path, run_dir / "jobs", asr_provider=self._asr,
-                asr_price_per_hour_usd=self._prices.asr_per_hour,
+                llm_provider=self._llm, on_stage=enter_stage, coarse_top=None,
+                asr_price_per_hour_usd=self._asr_price,
                 asr_workers=self._asr_workers, language=self._language,
-                llm_provider=self._llm, on_stage=enter_stage,
-                llm_price_per_1m_input_usd=self._prices.chat_input_per_1m,
-                llm_price_per_1m_output_usd=self._prices.chat_output_per_1m,
+                llm_price_per_1m_input_usd=self._llm_price_in,
+                llm_price_per_1m_output_usd=self._llm_price_out,
                 # Check each paid batch before dispatching the next one.
                 coarse_workers=1,
             )
@@ -308,65 +297,63 @@ class Workbench:
             }
             write_json(journal, manifest)
 
-            enter_stage("select")
-            self._select(job_dir)
-            select_step = load_state(job_dir)["steps"].get("select", {})
-            if select_step.get("status") != "done" or select_step.get("artifact") != SELECTION_PATH:
-                raise ClipkitError("缺少有效的选片记录")
-            selected = read_json(_managed_file(job_dir / SELECTION_PATH, run_dir))
-            if selected["video_fingerprint"] != source_fingerprint:
-                raise ClipkitError("选片记录不属于当前录播")
-            selection_id = uuid4().hex
-            manifest["selection"] = {
-                "id": selection_id,
-                "source_id": run.source_id,
-                "record": f"{relative_job}/{SELECTION_PATH}",
-            }
-            write_json(journal, manifest)
-            if selected.get("none"):
-                with self._lock:
-                    run.status = "no_clip"
-                    run.message = "Agent 记录了「整场不剪」，未进入生产。"
-                    self._history.record(run.snapshot())
-                return
-            selection = _Selection(selection_id, selected["title"], selected["start"], selected["end"])
+            def selection_dir(selection_id: str) -> Path:
+                return job_dir / "artifacts" / "workbench-selections" / selection_id
 
-            result = produce_job(
-                job_dir, self._llm, on_stage=enter_stage,
-                price_per_1m_input_usd=self._prices.chat_input_per_1m,
-                price_per_1m_output_usd=self._prices.chat_output_per_1m,
+            def record_selection(selected: dict) -> str:
+                selection_id = uuid4().hex
+                record = selection_dir(selection_id) / "selection.json"
+                write_json(record, selected)
+                entry = {"id": selection_id, "source_id": run.source_id,
+                         "record": record.relative_to(run_dir).as_posix()}
+                manifest["selections"].append(entry)
+                manifest.setdefault("selection", entry)  # First record for single-clip readers.
+                write_json(journal, manifest)
+                return selection_id
+
+            def record_delivery(selection_id: str, result: dict) -> None:
+                selected = result["selection"]
+                selection = _Selection(selection_id, selected["title"], selected["start"], selected["end"])
+                path = _managed_file(Path(result["output_path"]), job_dir)
+                clip = _Clip(uuid4().hex, selection, result["duration_seconds"])
+                # The pipeline's latest selection and check files are mutable; the
+                # records referenced by delivered clips must not be.
+                check_path = selection_dir(selection_id) / "check.json"
+                write_json(check_path, read_json(_managed_file(job_dir / result["check"]["report"], job_dir)))
+                entry = {"id": clip.id, "selection_id": selection.id,
+                         "media": path.relative_to(run_dir).as_posix(),
+                         "check": check_path.relative_to(run_dir).as_posix()}
+                manifest["clips"].append(entry)
+                manifest.setdefault("clip", entry)
+                write_json(journal, manifest)
+                with self._lock:
+                    clips = [*run.clips, clip]
+                    status = "completed" if len(clips) == run.count else "running"
+                    published = replace(run, clips=clips, status=status)
+                    self._history.record(published.snapshot(), delivery=(clip.id, path))
+                    run.clips = clips
+                    run.status = status
+
+            produce_batch(
+                job_dir, run.count, select=self._select, llm=self._llm,
+                price_per_1m_input_usd=self._llm_price_in,
+                price_per_1m_output_usd=self._llm_price_out,
+                on_stage=enter_stage, on_selection=record_selection, on_delivery=record_delivery,
             )
-            check = result["check"]
-            if not check["ok"]:
-                reasons = "、".join(
-                    _CHECK_LABELS.get(code, "成片质量不符合要求")
-                    for code in check["failed_checks"]
-                )
-                self._fail(run, f"成片未通过自检：{reasons or '成片质量不符合要求'}。")
-                return
-            path = _managed_file(Path(result["output_path"]), job_dir)
-            clip = _Clip(uuid4().hex, selection, result["duration_seconds"])
-            manifest["clip"] = {
-                "id": clip.id,
-                "selection_id": selection.id,
-                "media": path.relative_to(run_dir).as_posix(),
-                "check": f"{relative_job}/{result['check']['report']}",
-            }
-            write_json(journal, manifest)
-            with self._lock:
-                delivered = replace(run, clip=clip, status="completed")
-                self._history.record(delivered.snapshot(), delivery=(clip.id, path))
-                self._current = delivered
-        except RecordingError as exc:
+        except BatchIncomplete as exc:
+            self._fail(run, str(exc), stage_failed=exc.stage_failed)
+        except (BudgetExceeded, RecordingError) as exc:
             self._fail(run, str(exc))
         except Exception:
             LOGGER.exception("剪辑台任务 %s 在 %s 阶段失败", run.id, run.started[-1])
-            self._fail(run, "此阶段处理失败，没有交付。可在启动剪辑台的终端查看详细信息。")
+            self._fail(run, "此阶段处理失败，未交齐指定成片数。可在启动剪辑台的终端查看详细信息。")
 
-    def _fail(self, run: _Run, message: str) -> None:
+    def _fail(self, run: _Run, message: str, *, stage_failed: bool = True) -> None:
         with self._lock:
             run.status = "incomplete"
             run.message = message
+            if stage_failed and run.started:
+                run.failed_stage = run.started[-1]
             self._history.record(run.snapshot())
 
 

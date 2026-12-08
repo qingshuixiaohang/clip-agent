@@ -326,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="真实转写原句或画面说明，可重复",
     )
     select.add_argument("--candidate", default=None, help="候选编号，例如 c001")
+    select.add_argument("--core", type=float, default=None, help="核心时刻在原片中的秒数")
     select.add_argument("--confidence", type=float, default=0.7)
     select.add_argument("--min-seconds", type=float, default=10.0)
     select.add_argument(
@@ -478,18 +479,18 @@ def _cmd_workbench(args) -> int:
 def _live_workbench(args):
     from .agent import select_with_agent
     from .bilibili import BilibiliSource
-    from .workbench import ModelPrices, Workbench
+    from .workbench import Workbench
 
     asr, llm = _asr_provider(args), _chat_provider(args)
-    prices = ModelPrices(args.asr_price_per_hour_usd, args.llm_price_per_1m_input_usd,
-                         args.llm_price_per_1m_output_usd)
+    asr_price = args.asr_price_per_hour_usd
+    llm_in, llm_out = args.llm_price_per_1m_input_usd, args.llm_price_per_1m_output_usd
     agent_in = args.agent_price_per_1m_input_usd
     agent_out = args.agent_price_per_1m_output_usd
-    agent_in = prices.chat_input_per_1m if agent_in is None else agent_in
-    agent_out = prices.chat_output_per_1m if agent_out is None else agent_out
-    rates = (prices.asr_per_hour, prices.chat_input_per_1m, prices.chat_output_per_1m, agent_in, agent_out)
-    if (not all(math.isfinite(rate) and rate >= 0 for rate in rates) or prices.asr_per_hour <= 0
-            or prices.chat_input_per_1m + prices.chat_output_per_1m <= 0):
+    agent_in = llm_in if agent_in is None else agent_in
+    agent_out = llm_out if agent_out is None else agent_out
+    rates = (asr_price, llm_in, llm_out, agent_in, agent_out)
+    if (not all(math.isfinite(rate) and rate >= 0 for rate in rates) or asr_price <= 0
+            or llm_in + llm_out <= 0):
         raise ClipkitError("请配置实际的 ASR、LLM 单价，确保剪辑台能执行预算保护；离线测试请用 --fixture")
     if (not math.isfinite(args.timeout) or args.timeout <= 0 or args.asr_workers < 1
             or (args.agent_max_budget_usd is not None and (
@@ -498,7 +499,9 @@ def _live_workbench(args):
         raise ClipkitError("Agent 的超时时间必须大于 0，Agent 预算必须大于 $0.01，ASR 并行数至少为 1")
     return Workbench(
         args.runs_dir, source=BilibiliSource(), asr=asr, llm=llm,
-        prices=prices, asr_workers=args.asr_workers, language=args.language,
+        asr_workers=args.asr_workers, language=args.language,
+        asr_price_per_hour_usd=asr_price,
+        llm_price_per_1m_input_usd=llm_in, llm_price_per_1m_output_usd=llm_out,
         select=partial(
             select_with_agent, claude_command=args.claude_command, model=args.model,
             price_in=agent_in, price_out=agent_out, timeout=args.timeout,
@@ -722,10 +725,11 @@ def _cmd_select(args) -> int:
             or args.end is not None
             or args.title
             or args.candidate
+            or args.core is not None
             or args.long_reason
         ):
             raise ClipkitError(
-                "--none 不能和 --start/--end/--title/--candidate/"
+                "--none 不能和 --start/--end/--title/--candidate/--core/"
                 "--long-reason 一起用"
             )
         result = reject_moment(
@@ -755,6 +759,7 @@ def _cmd_select(args) -> int:
             reason=args.reason,
             evidence=args.evidence,
             candidate_id=args.candidate,
+            core_seconds=args.core,
             confidence=args.confidence,
             min_seconds=args.min_seconds,
             max_seconds=args.max_seconds,
