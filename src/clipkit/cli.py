@@ -63,7 +63,7 @@ def _add_asr_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--asr-model",
-        default=os.environ.get("CLIPKIT_ASR_MODEL") or "qwen-audio-3.0-asr-flash",
+        default=os.environ.get("CLIPKIT_ASR_MODEL") or "qwen-audio-3.1-asr-flash",
     )
     parser.add_argument("--asr-api-key-env", default="CLIPKIT_ASR_API_KEY")
     parser.add_argument(

@@ -178,8 +178,8 @@ class BailianAsrProvider:
                 raise AsrError(
                     f"ASR 接口返回错误：{payload.get('message')}"
                 )
-            output = payload.get("output") or {}
-            usage = payload.get("usage") or {}
+            output = _unwrap_output(payload.get("output") or {})
+            usage = payload.get("usage") or output.get("usage") or {}
 
         return _bailian_payload(output, language=language, usage=usage)
 
@@ -267,7 +267,7 @@ def _parse_bailian_sse(raw: bytes) -> tuple[dict, dict]:
             continue
         if isinstance(event.get("usage"), dict):
             usage = event["usage"]
-        output = event.get("output") or {}
+        output = _unwrap_output(event.get("output") or {})
         if isinstance(output.get("usage"), dict):
             usage = output["usage"]
         if isinstance(output.get("text"), str):
@@ -277,6 +277,20 @@ def _parse_bailian_sse(raw: bytes) -> tuple[dict, dict]:
             _merge_sentence(sentences, sentence)
     merged = [sentences[key] for key in sorted(sentences)]
     return {"sentences": merged, "text": text}, usage
+
+
+def _unwrap_output(output: dict) -> dict:
+    """百炼真实响应会把结果再包一层 output.output，这里统一摊平。"""
+    nested = output.get("output")
+    if isinstance(nested, dict) and (
+        "sentence" in nested or "sentences" in nested
+    ):
+        merged = dict(nested)
+        for key, value in output.items():
+            if key != "output":
+                merged.setdefault(key, value)
+        return merged
+    return output
 
 
 def _merge_sentence(store: dict[int, dict], sentence) -> None:

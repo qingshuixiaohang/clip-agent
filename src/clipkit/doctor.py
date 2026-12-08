@@ -66,7 +66,7 @@ def doctor() -> dict:
     configured = {
         "asr_base_url": bool(os.environ.get("CLIPKIT_ASR_BASE_URL")),
         "asr_api_key": bool(os.environ.get("CLIPKIT_ASR_API_KEY")),
-        "asr_model": os.environ.get("CLIPKIT_ASR_MODEL") or "qwen-audio-3.0-asr-flash",
+        "asr_model": os.environ.get("CLIPKIT_ASR_MODEL") or "qwen-audio-3.1-asr-flash",
         "llm_base_url": bool(os.environ.get("CLIPKIT_LLM_BASE_URL")),
         "llm_api_key": bool(os.environ.get("CLIPKIT_LLM_API_KEY")),
         "llm_model": os.environ.get("CLIPKIT_LLM_MODEL") or "glm-5.3-flash",

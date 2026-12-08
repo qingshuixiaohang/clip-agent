@@ -19,7 +19,7 @@ PowerShell：
 $env:CLIPKIT_ASR_PROVIDER="bailian"
 $env:CLIPKIT_ASR_BASE_URL="https://dashscope.aliyuncs.com"
 $env:CLIPKIT_ASR_API_KEY="sk-..."
-$env:CLIPKIT_ASR_MODEL="qwen-audio-3.0-asr-flash"
+$env:CLIPKIT_ASR_MODEL="qwen-audio-3.1-asr-flash"
 $env:CLIPKIT_ASR_PRICE_PER_HOUR_USD="0.10"
 
 $env:CLIPKIT_LLM_BASE_URL="https://你的服务/v1"

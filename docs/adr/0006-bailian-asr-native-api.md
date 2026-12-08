@@ -12,7 +12,7 @@ accepted
 
 新增 `CLIPKIT_ASR_PROVIDER`（`http` | `bailian`），默认 `http` 保持通用：
 
-- `bailian`：调用 `qwen-audio-3.0-asr-flash` 的原生 `multimodal-generation` 接口，本地音频以 base64 data URI 提交；解析 `output.sentence` / `output.sentences` 的 `begin_time` / `end_time`（毫秒），归一化成 `{start, end, text}`（秒）。
+- `bailian`：调用 `qwen-audio-3.1-asr-flash` 的原生 `multimodal-generation` 接口，本地音频以 base64 data URI 提交；解析 `output.sentence` / `output.sentences` 的 `begin_time` / `end_time`（毫秒），归一化成 `{start, end, text}`（秒）。百炼真实响应会把结果再包一层 `output.output`，适配器会先摊平。
 - 音频达到 1 分钟时百炼会改用 SSE 返回，适配器同时解析普通 JSON 和 SSE。
 - base64 后超过接口大小上限时，用 ffmpeg 转成 48kbps 单声道 MP3 再提交。
 - 其余 OpenAI 兼容 ASR 仍走 `http` 模式，接口契约不变。
