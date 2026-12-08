@@ -1,0 +1,73 @@
+/* The source/editor uses the same monitor as one-click delivery. */
+.screen[data-trim-preview] > :is(#player, #placeholder) { display: none; }
+.trim-origin { margin-block: .72rem .65rem; color: var(--muted); font-size: .82rem; }
+.trim-heading, .trim-ruler, .trim-fields, .trim-buttons, .clip-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .55rem;
+}
+.trim-heading, .trim-ruler { justify-content: space-between; }
+.clip-actions { justify-content: flex-end; }
+.trim-buttons { margin-top: .7rem; }
+.trim-buttons .primary { flex: initial; }
+.trim-ruler {
+  padding-inline: .5rem; font: .78rem ui-monospace, Consolas, monospace;
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+#trim-position { color: var(--accent); }
+.trim-track {
+  position: relative; height: 2.8rem; margin-block: .55rem .2rem;
+  border-radius: .4rem; background: var(--inset); overflow: hidden;
+}
+.trim-rail {
+  position: absolute; inset: .65rem .5rem; border: 1px solid var(--line); border-radius: .25rem;
+  pointer-events: none; /* Retained-range highlights must not intercept the sliders. */
+}
+.trim-retained {
+  position: absolute; inset-block: 0; border: 1px solid #759668; border-radius: .15rem;
+  background: #32492c;
+}
+.trim-retained[data-selected] { background: #466837; border-color: var(--accent); z-index: 1; }
+.trim-track[data-invalid] .trim-retained[data-selected] { background: #51363b; border-color: var(--danger); }
+.trim-segments {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .35rem;
+  margin: .5rem 0 .65rem; color: var(--muted); font-size: .78rem;
+}
+.trim-segments button { padding: .25rem .5rem; font: inherit; font-variant-numeric: tabular-nums; }
+.trim-segments button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.trim-slider {
+  position: absolute; inset: 0; appearance: none; border: 0; border-radius: 0;
+  width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; background: transparent;
+  touch-action: none;
+}
+.trim-slider:focus-visible { outline-offset: -3px; }
+.trim-slider::-webkit-slider-thumb {
+  appearance: none; width: 1rem; height: 2rem; border-radius: .23rem;
+}
+.trim-bound { pointer-events: none; }
+.trim-bound::-webkit-slider-thumb {
+  pointer-events: auto; cursor: ew-resize; border: 1px solid var(--accent); background: #263820;
+}
+.trim-seek { cursor: pointer; }
+.trim-seek::-webkit-slider-thumb {
+  background: linear-gradient(90deg, transparent 42%, var(--text) 42% 58%, transparent 58%);
+}
+.trim-seek::-moz-range-thumb {
+  width: 1rem; height: 2rem; border: 0;
+  background: linear-gradient(90deg, transparent 42%, var(--text) 42% 58%, transparent 58%);
+}
+.trim-bound::-moz-range-thumb {
+  pointer-events: auto; cursor: ew-resize; width: 1rem; height: 2rem;
+  border-radius: .23rem; border: 1px solid var(--accent); background: #263820;
+}
+.trim-fields { align-items: flex-end; }
+.trim-fields label { width: min(10rem, 100%); margin-bottom: 0; }
+.trim-fields input { margin-top: .25rem; font-variant-numeric: tabular-nums; }
+.trim-fields output { color: var(--muted); padding-block: .45rem; }
+.trim-status { margin-top: .65rem; font-size: .83rem; }
+.trim-outputs {
+  margin-top: .9rem; border-top: 1px solid var(--line); padding-top: .65rem;
+}
+.trim-outputs ul { list-style: none; padding: 0; margin: 0; }
+.trim-outputs li {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: .5rem; padding-top: .55rem;
+}

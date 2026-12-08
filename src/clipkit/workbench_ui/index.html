@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>剪辑台 · Clip Agent</title>
+  <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/workbench-trim.css">
+  <link rel="stylesheet" href="/workbench-history.css">
+  <script src="/workbench-trim.js" defer></script>
+  <script src="/workbench-history.js" defer></script>
+  <script src="/workbench.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="brand">
+        <span class="brand-icon" aria-hidden="true">▷</span>
+        <span><span class="product-name">剪辑台</span><span class="product-caption">CLIP AGENT / WORKBENCH</span></span>
+      </div>
+      <span class="badge"><span class="dot" aria-hidden="true"></span> <span id="source-mode">本机 · 公开录播</span></span>
+    </div>
+  </header>
+  <main class="workbench">
+    <section class="panel preview" aria-labelledby="preview-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">MONITOR</p><h1 id="preview-heading">成片预览</h1></div>
+        <span id="preview-tag" class="tag">中日双语 · MP4</span>
+      </header>
+      <div class="screen" id="preview-screen">
+        <video id="player" controls playsinline preload="metadata" aria-label="成片预览" hidden></video>
+        <video id="trim-player" playsinline preload="metadata" aria-label="原片区间预览" hidden></video>
+        <div id="placeholder" class="placeholder">
+          <span class="play-mark" aria-hidden="true">▷</span>
+          <p id="preview-hint">等待成片</p>
+          <small>通过自检后，成片将在此就绪。</small>
+        </div>
+      </div>
+      <p id="preview-caption" class="panel-foot">成片保留来源音轨，内嵌日语／简体中文字幕。</p>
+    </section>
+
+    <section class="panel controls" aria-labelledby="controls-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">AUTO CUT</p><h2 id="controls-heading">一键剪</h2></div>
+      </header>
+      <form id="run-form">
+        <label for="link">B 站录播链接</label>
+        <div class="source-field">
+          <input id="link" type="url" required placeholder="https://www.bilibili.com/video/…" autocomplete="off" spellcheck="false" maxlength="512">
+          <button id="fill-fixture" class="link-button" type="button" hidden disabled>填入测试链接</button>
+        </div>
+        <div id="page-picker" hidden>
+          <label for="source-page">选择要下载的一 P</label>
+          <select id="source-page" required disabled></select>
+        </div>
+        <div class="submit-row">
+          <div class="count-field">
+            <label for="count">指定成片数</label>
+            <input id="count" type="number" required min="1" max="10" step="1" value="3">
+          </div>
+          <button id="start" class="primary" type="submit" disabled>一键剪</button>
+          <button id="stop-run" class="stop-run" type="button" hidden disabled>停止</button>
+        </div>
+        <p class="fixture-note" id="source-note">仅下载选中的公开分 P，下载完成后才开始付费备料。请仅使用有权处理的录播。</p>
+        <p id="request-error" class="error" role="alert" hidden></p>
+      </form>
+      <div class="progress">
+        <div class="progress-heading"><h3>处理阶段</h3><span id="run-status" role="status">就绪</span></div>
+        <p id="run-spend" class="panel-foot run-spend">已计花费：—</p>
+        <p class="fixture-note">按可取得的用量和配置单价计入；已发出的请求和已启动的选片 Agent 仍可能计费。</p>
+        <ol id="stages" class="stages" aria-label="处理阶段"></ol>
+      </div>
+    </section>
+
+    <section class="panel results" aria-labelledby="results-heading">
+      <header class="panel-heading">
+        <div><p class="kicker">OUTPUT</p><h2 id="results-heading">成片</h2></div>
+        <span id="delivery-count" class="counter" aria-label="交付条数">0 / 3</span>
+      </header>
+      <p id="result-context" class="panel-foot history-context" hidden></p>
+      <p id="result-message" class="panel-foot" role="status">暂无成片。</p>
+      <button id="resume-run" class="primary resume-run" type="button" aria-describedby="result-message" hidden disabled>补齐</button>
+      <p id="resume-error" class="panel-foot error" role="alert" hidden></p>
+      <ul id="result" class="clip-list" aria-label="已交付成片" hidden></ul>
+      <section class="recent-runs" aria-labelledby="recent-heading">
+        <div class="history-heading">
+          <h3 id="recent-heading">最近任务</h3>
+          <button id="show-latest" class="link-button" type="button" hidden>返回当前任务</button>
+        </div>
+        <p id="history-empty" class="panel-foot">正在读取最近任务…</p>
+        <p id="history-error" class="error" role="alert" hidden></p>
+        <ul id="history-list" class="history-list" aria-label="最近任务"></ul>
+      </section>
+    </section>
+
+    <section class="panel editor-space" aria-labelledby="editor-heading">
+      <header class="trim-heading">
+        <div><p class="kicker">WORKSPACE</p><h2 id="editor-heading">手动剪辑</h2></div>
+        <button id="prepare-original" type="button" class="link-button" disabled>从原片开剪</button>
+      </header>
+      <p id="trim-origin" class="trim-origin">填入录播链接后，从原片开剪；也可从 AI 成片打开原片区间。</p>
+      <div id="trim-editor" hidden>
+        <div class="trim-ruler" aria-hidden="true">
+          <span>00:00.000</span><span id="trim-position"></span><span id="trim-total"></span>
+        </div>
+        <div id="trim-track" class="trim-track" role="group" aria-label="单轨原片时间线">
+          <div id="trim-rail" class="trim-rail" aria-hidden="true"></div>
+          <input id="trim-seek" class="trim-slider trim-seek" type="range" min="0" step="0.001" aria-label="播放位置">
+          <input id="trim-in" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动起点">
+          <input id="trim-out" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动终点">
+        </div>
+        <div class="trim-segments" id="trim-segments" role="group" aria-label="选择保留区间"></div>
+        <div class="trim-fields">
+          <label for="trim-start">起点（秒）<input id="trim-start" type="number" min="0" step="0.001" required></label>
+          <label for="trim-end">终点（秒）<input id="trim-end" type="number" min="0" step="0.001" required></label>
+          <output id="trim-length" for="trim-start trim-end"></output>
+        </div>
+        <div class="trim-buttons">
+          <button id="trim-play" type="button" disabled>播放保留区间</button>
+          <button id="trim-split" type="button" disabled>在播放点切开</button>
+          <button id="trim-remove" type="button" disabled>删除选中段</button>
+          <button id="trim-save" type="button" class="primary" disabled>生成双语 MP4</button>
+        </div>
+      </div>
+      <p id="trim-status" class="trim-status" role="status" hidden></p>
+      <section id="trim-outputs" class="trim-outputs" aria-labelledby="trim-outputs-heading" hidden>
+        <h3 id="trim-outputs-heading">手动成片</h3>
+        <ul id="trim-output-list"></ul>
+      </section>
+    </section>
+  </main>
+</body>
+</html>
