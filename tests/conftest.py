@@ -138,6 +138,7 @@ class _FakeAsrServer(http.server.ThreadingHTTPServer):
         self.segments_every = None
         self.sse = False
         self.no_words_at = None
+        self.punctuated = False
 
 
 def _wav_seconds(data: bytes) -> float:
@@ -291,19 +292,43 @@ class _FakeAsrHandler(http.server.BaseHTTPRequestHandler):
             return
 
         duration = _wav_seconds(audio_bytes)
-        sentence = {
-            "sentence_id": 1,
-            "begin_time": 500,
-            "end_time": 1500,
-            "text": f"bailian-{index}",
-            "sentence_end": True,
-            "words": [
+        if self.server.punctuated:
+            words = [
+                {
+                    "begin_time": 500,
+                    "end_time": 900,
+                    "text": f"bailian-{index}-a",
+                    "punctuation": "。",
+                },
+                {
+                    "begin_time": 1000,
+                    "end_time": 1400,
+                    "text": f"bailian-{index}-b",
+                    "punctuation": "？",
+                },
+            ]
+            sentence_text = "".join(
+                word["text"] + word["punctuation"] for word in words
+            )
+            begin_ms, end_ms = 500, 1400
+        else:
+            words = [
                 {
                     "begin_time": 500,
                     "end_time": 1500,
                     "text": f"bailian-{index}",
+                    "punctuation": "",
                 }
-            ],
+            ]
+            sentence_text = f"bailian-{index}"
+            begin_ms, end_ms = 500, 1500
+        sentence = {
+            "sentence_id": 1,
+            "begin_time": begin_ms,
+            "end_time": end_ms,
+            "text": sentence_text,
+            "sentence_end": True,
+            "words": words,
         }
         if self.server.sse:
             events = [

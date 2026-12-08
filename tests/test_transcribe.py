@@ -116,6 +116,51 @@ def test_transcribe_bailian_parses_sse_stream(
     ]
 
 
+def test_transcribe_bailian_splits_on_word_punctuation(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+    fake_asr.punctuated = True
+
+    result = _transcribe_bailian(run_cli, job_dir, fake_asr)
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["segment_count"] == 6
+
+    manifest = json.loads(
+        (job_dir / "artifacts/audio/chunks.json").read_text(encoding="utf-8")
+    )
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    expected = []
+    for chunk in manifest["chunks"]:
+        expected.append(
+            (
+                chunk["start"] + 0.5,
+                chunk["start"] + 0.9,
+                f"bailian-{chunk['index']}-a。",
+            )
+        )
+        expected.append(
+            (
+                chunk["start"] + 1.0,
+                chunk["start"] + 1.4,
+                f"bailian-{chunk['index']}-b？",
+            )
+        )
+    actual = [
+        (segment["start"], segment["end"], segment["text"])
+        for segment in transcript["segments"]
+    ]
+    assert len(actual) == len(expected)
+    for (a_start, a_end, a_text), (e_start, e_end, e_text) in zip(actual, expected):
+        assert a_start == pytest.approx(e_start, abs=1e-6)
+        assert a_end == pytest.approx(e_end, abs=1e-6)
+        assert a_text == e_text
+
+
 def test_transcribe_bailian_treats_no_words_chunk_as_empty(
     run_cli, silent_video, tmp_path, fake_asr
 ):

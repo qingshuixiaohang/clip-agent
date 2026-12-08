@@ -31,6 +31,7 @@ TRANSCRIPT_PATH = "artifacts/transcript.json"
 AUDIO_MANIFEST_PATH = "artifacts/audio/chunks.json"
 
 SCHEMA_VERSION = 1
+CACHE_VERSION = 2
 
 
 class AsrError(ClipkitError):
@@ -324,33 +325,12 @@ def _bailian_payload(output: dict, *, language: str, usage: dict) -> dict:
 
     segments = []
     for sentence in sentences:
-        if not isinstance(sentence, dict):
-            continue
-        text = str(sentence.get("text") or "").strip()
-        if not text:
-            continue
-        end_ms = sentence.get("end_time")
-        if end_ms is None:
-            word_ends = [
-                word.get("end_time")
-                for word in sentence.get("words") or []
-                if isinstance(word, dict) and isinstance(word.get("end_time"), (int, float))
-            ]
-            end_ms = max(word_ends) if word_ends else None
-        start_ms = sentence.get("begin_time")
-        if not isinstance(start_ms, (int, float)) or not isinstance(end_ms, (int, float)):
-            continue
-        start = max(0.0, float(start_ms) / 1000.0)
-        end = float(end_ms) / 1000.0
-        if end <= start:
-            end = start + 0.01
-        segments.append(
-            {"start": round(start, 3), "end": round(end, 3), "text": text}
-        )
+        if isinstance(sentence, dict):
+            segments.extend(_sentence_segments(sentence))
 
     text = str(output.get("text") or "").strip()
     if not text:
-        text = " ".join(segment["text"] for segment in segments)
+        text = "".join(segment["text"] for segment in segments)
     duration = None
     if isinstance(usage, dict) and isinstance(usage.get("duration"), (int, float)):
         duration = float(usage["duration"])
@@ -360,6 +340,79 @@ def _bailian_payload(output: dict, *, language: str, usage: dict) -> dict:
         "segments": segments,
         "duration": duration,
     }
+
+
+def _sentence_segments(sentence: dict) -> list[dict]:
+    """把百炼返回的一整句按词级标点切成字幕级分段。
+
+    百炼对长音频往往只返回一个 ``sentence``，整段文本挂在里面；但 ``words``
+    带有每个词的毫秒时间戳和标点。按标点切词可以得到句子级时间轴。
+    """
+    words = [word for word in sentence.get("words") or [] if isinstance(word, dict)]
+    runs: list[list[dict]] = []
+    current: list[dict] = []
+    for word in words:
+        current.append(word)
+        if str(word.get("punctuation") or "").strip():
+            runs.append(current)
+            current = []
+    if current:
+        runs.append(current)
+
+    segments = []
+    for run in runs:
+        text = "".join(
+            str(word.get("text") or "") + str(word.get("punctuation") or "")
+            for word in run
+        ).strip()
+        if not text:
+            continue
+        start_ms = _first_time(run, "begin_time")
+        end_ms = _last_time(run, "end_time")
+        if start_ms is None or end_ms is None:
+            continue
+        segments.append(_segment(start_ms, end_ms, text))
+
+    if segments:
+        return segments
+
+    text = str(sentence.get("text") or "").strip()
+    start_ms = sentence.get("begin_time")
+    end_ms = sentence.get("end_time")
+    if end_ms is None:
+        word_ends = [
+            word.get("end_time")
+            for word in words
+            if isinstance(word.get("end_time"), (int, float))
+        ]
+        end_ms = max(word_ends) if word_ends else None
+    if text and isinstance(start_ms, (int, float)) and isinstance(end_ms, (int, float)):
+        return [_segment(start_ms, end_ms, text)]
+    return []
+
+
+def _first_time(words: list[dict], key: str) -> float | None:
+    for word in words:
+        value = word.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
+def _last_time(words: list[dict], key: str) -> float | None:
+    for word in reversed(words):
+        value = word.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
+def _segment(start_ms: float, end_ms: float, text: str) -> dict:
+    start = max(0.0, float(start_ms) / 1000.0)
+    end = float(end_ms) / 1000.0
+    if end <= start:
+        end = start + 0.01
+    return {"start": round(start, 3), "end": round(end, 3), "text": text}
 
 
 def transcribe_job(
@@ -490,7 +543,8 @@ def _run_transcription(
                 cached_raw = None
                 cached_meta = None
             if (
-                cached_meta.get("provider") == provider.name
+                cached_meta.get("cache_version") == CACHE_VERSION
+                and cached_meta.get("provider") == provider.name
                 and cached_meta.get("model") == provider.model
                 and cached_meta.get("language") == language
                 and cached_meta.get("chunk_sha256") == chunk_sha
@@ -502,6 +556,7 @@ def _run_transcription(
         if raw is None:
             raw = provider.transcribe(audio_path, language=language)
             meta = {
+                "cache_version": CACHE_VERSION,
                 "provider": provider.name,
                 "model": provider.model,
                 "language": language,
@@ -585,7 +640,8 @@ def _cached_cost(
         except (OSError, ValueError):
             continue
         if (
-            meta.get("provider") != provider.name
+            meta.get("cache_version") != CACHE_VERSION
+            or meta.get("provider") != provider.name
             or meta.get("model") != provider.model
             or meta.get("language") != language
         ):
