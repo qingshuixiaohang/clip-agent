@@ -3,4 +3,4 @@ class ClipkitError(Exception):
 
 
 class BudgetExceeded(ClipkitError):
-    """Configured budget or its authorization threshold stopped a request."""
+    """No new paid requests are allowed under the job's current budget."""

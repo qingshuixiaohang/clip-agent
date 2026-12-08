@@ -3,13 +3,13 @@
 // The one retained interval is always in original-recording time. No preview
 // URL, edited-media time, or local file path is ever accepted as export input.
 class TrimEditor {
-  constructor({link, aiPlayer}) {
+  constructor({link, aiPlayer, aiResults}) {
     const el = (id) => document.getElementById(id);
     Object.assign(this, {
-      link, aiPlayer,
+      link, aiPlayer, aiResults,
       screen: el("preview-screen"), player: el("trim-player"),
       heading: el("preview-heading"), tag: el("preview-tag"), caption: el("preview-caption"),
-      original: el("prepare-original"), editAi: el("trim-ai"), previewAi: el("preview-ai"),
+      original: el("prepare-original"),
       editor: el("trim-editor"), origin: el("trim-origin"), track: el("trim-track"),
       seek: el("trim-seek"), inPoint: el("trim-in"), outPoint: el("trim-out"),
       start: el("trim-start"), end: el("trim-end"), length: el("trim-length"),
@@ -19,8 +19,6 @@ class TrimEditor {
       mode: "ai", connected: false, busy: false, sourcePlayable: false,
     });
     this.original.addEventListener("click", () => this.openOriginal());
-    this.editAi.addEventListener("click", () => this.openAiRange());
-    this.previewAi.addEventListener("click", () => this.monitor("ai"));
     this.link.addEventListener("input", () => this.updateControls());
     this.save.addEventListener("click", () => this.exportRange());
     this.play.addEventListener("click", () => this.togglePlay());
@@ -60,18 +58,11 @@ class TrimEditor {
     this.updateControls();
   }
 
-  showAiResult(run) {
-    this.result = run;
-    this.updateControls();
-  }
-
   updateControls() {
     const locked = this.busy || !this.connected;
-    const hasAi = Boolean(this.result?.clips?.length);
     const valid = this.draft && this.readRange();
     this.original.disabled = locked;
-    this.editAi.disabled = locked || !hasAi;
-    this.previewAi.hidden = !hasAi || this.mode === "ai";
+    for (const button of this.aiResults.querySelectorAll("[data-trim-ai]")) button.disabled = locked;
     for (const field of [this.start, this.end, this.inPoint, this.outPoint]) field.disabled = this.busy;
     this.seek.disabled = !valid || this.busy;
     this.play.disabled = !valid || !this.sourcePlayable;
@@ -107,12 +98,9 @@ class TrimEditor {
     });
   }
 
-  async openAiRange() {
-    const run = this.result;
-    const clip = run?.clips?.[0];
-    if (!clip) return;
+  async openAiRange(clip, sourceId) {
     await this.perform("正在定位选片记录对应的原片区间。", async () => {
-      const {source} = await trimRequest(`/api/source/${clip.source_id ?? run.source_id}`);
+      const {source} = await trimRequest(`/api/source/${sourceId}`);
       this.loadSource(source, clip.source_range);
     });
   }

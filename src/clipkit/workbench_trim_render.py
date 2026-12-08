@@ -5,8 +5,8 @@ from pathlib import Path
 from .asr import TRANSCRIPT_PATH, AsrProvider, transcribe_job
 from .audio import prepare_audio
 from .errors import ClipkitError
-from .jobio import load_job, load_state, read_json, recompute_budget, save_state, write_json
-from .llm import JsonChatProvider, cost_from_usage
+from .jobio import load_job, load_state, read_json, write_json
+from .llm import JsonChatProvider
 from .render import render_clip
 from .subtitles import build_subtitles
 from .translation import GLOSSARY_PATH, PROMPT_VERSION, TRANSLATE_DIR, translate_range
@@ -14,20 +14,6 @@ from .translation import GLOSSARY_PATH, PROMPT_VERSION, TRANSLATE_DIR, translate
 
 class MissingSubtitles(ClipkitError):
     pass
-
-
-class _MeteredTranslation:
-    def __init__(self, provider: JsonChatProvider, prices: tuple[float, float]):
-        self._provider = provider
-        self._prices = prices
-        self.name = provider.name
-        self.model = provider.model
-        self.new_cost = 0.0
-
-    def complete_json(self, system: str, user: str) -> tuple[dict, dict]:
-        result, usage = self._provider.complete_json(system, user)
-        self.new_cost += cost_from_usage(usage, *self._prices)
-        return result, usage
 
 
 def render_trim(
@@ -68,23 +54,10 @@ def _subtitle_data(
             {"index": i, "start": cue[0], "end": cue[1], "ja": cue[2], "zh": known[cue]}
             for i, cue in enumerate(cues)
         ]}
-    metered = _MeteredTranslation(llm, prices)
-    previous = float(load_state(job_dir)["steps"].get("translate", {}).get("cost_usd") or 0)
-    try:
-        translated = translate_range(
-            job_dir, metered, start=start, end=end, known_source_cues=known,
-            price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1],
-        )
-    finally:
-        # The CLI step describes its latest range. Keep cumulative spend for
-        # the shared recording and charge only requests actually submitted.
-        state = load_state(job_dir)
-        if (step := state["steps"].get("translate")) is not None:
-            total = round(previous + metered.new_cost, 6)
-            if step["cost_usd"] != total:
-                step["cost_usd"] = total
-                recompute_budget(state)
-                save_state(job_dir, state)
+    translated = translate_range(
+        job_dir, llm, start=start, end=end, known_source_cues=known,
+        price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1],
+    )
     translation = read_json(job_dir / translated["artifact"])
     translated_cues = [(row["start"], row["end"], row["ja"]) for row in translation["lines"]]
     if translated_cues != cues:

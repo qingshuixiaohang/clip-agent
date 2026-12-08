@@ -196,8 +196,9 @@ def test_ai_range_reopens_the_original_and_reuses_subtitles_without_overwriting_
         assert start(port, FIXTURE_LINK)[0] == 202
         original_run = finished(port)
         ai, = original_run["clips"]
+        assert ai["source_id"] == original_run["source_id"]
         assert ai["source_range"] == {"start": 3, "end": 15}
-        source = wait_for(port, f"/api/source/{original_run['source_id']}", "source")
+        source = wait_for(port, f"/api/source/{ai['source_id']}", "source")
         assert source["status"] == "ready" and source["duration_seconds"] == 18
         assert source["preview_url"] != ai["preview_url"]
         source_before = request(port, "GET", source["preview_url"])[2]
@@ -322,10 +323,10 @@ def test_trim_uses_video_bounds_when_the_audio_track_ends_first(tmp_path, ffmpeg
 
 
 def test_a_historical_ai_clip_can_edit_its_own_original_after_restart(tmp_path, ffmpeg_available):
-    from clipkit.workbench_fixtures import fixture_workbench
-
     runs = tmp_path / "runs"
-    with running(fixture_workbench(runs)) as port:
+    initial = Workbench(runs, source=FixtureSource(), asr=FixtureAsr(),
+                        llm=FixtureChat(), select=fixture_select)
+    with running(initial) as port:
         assert start(port, FIXTURE_LINK)[0] == 202
         older = finished(port)
         original_ai, = older["clips"]

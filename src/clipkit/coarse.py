@@ -87,13 +87,13 @@ def coarse_job(
     *,
     window_seconds: float = 180.0,
     overlap_seconds: float = 60.0,
-    top: int = 15,
+    top: int | None = 15,
     batch_size: int = 10,
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
     workers: int = DEFAULT_COARSE_WORKERS,
 ) -> dict:
-    if top <= 0:
+    if top is not None and top <= 0:
         raise ClipkitError("候选数量必须大于 0")
     if batch_size <= 0:
         raise ClipkitError("每批窗口数必须大于 0")
@@ -125,7 +125,7 @@ def coarse_job(
     step_fingerprint = fingerprint(
         {
             "cache": cache_fingerprint,
-            "top": int(top),
+            "top": top,
             "batch_size": int(batch_size),
             "price_per_1m_input_usd": float(price_per_1m_input_usd),
             "price_per_1m_output_usd": float(price_per_1m_output_usd),
@@ -216,7 +216,7 @@ def _run_coarse(
     overlap_seconds: float,
     provider: JsonChatProvider,
     cache_fingerprint: str,
-    top: int,
+    top: int | None,
     batch_size: int,
     price_in: float,
     price_out: float,

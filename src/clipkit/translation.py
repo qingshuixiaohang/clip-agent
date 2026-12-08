@@ -1,10 +1,10 @@
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .errors import ClipkitError
 from .jobio import (
-    budget_gate,
     ensure_budget,
     fingerprint,
     load_job,
@@ -23,6 +23,7 @@ GLOSSARY_PATH = "artifacts/glossary.json"
 PROMPT_VERSION = "translate-v1"
 SCHEMA_VERSION = 1
 MAX_LINES = 600
+ChatRequest = Callable[[str, str], tuple[dict, dict]]
 
 GLOSSARY_SYSTEM = """你是日语 VTuber 游戏直播的术语表整理器。从给出的日文字幕里找出翻译成简体中文时需要统一译法的专有名词：角色名、地名、组织名、游戏系统名、技能名、主播昵称等。只收真正需要统一的词，不要收普通词汇。给出日文原词、推荐简体中文译名和类型；没有把握的译名可以音译或保留日文。只返回 JSON，格式：{"terms":[{"source":"...","target":"...","type":"..."}]}。"""
 
@@ -141,6 +142,7 @@ def translate_range(
         _, step_fingerprint = _fingerprints(None)
 
     ensure_budget(state, "翻译")
+    steps = state.setdefault("steps", {})
     step = {
         "status": "running",
         "input_fingerprint": step_fingerprint,
@@ -148,43 +150,39 @@ def translate_range(
         "started_at": now(),
         "finished_at": None,
         "duration_seconds": None,
-        "cost_usd": 0.0,
+        "cost_usd": float(steps.get("translate", {}).get("cost_usd") or 0.0),
         "error": None,
     }
-    state.setdefault("steps", {})["translate"] = step
+    steps["translate"] = step
     save_state(job_dir, state)
+
+    def request(system: str, user: str) -> tuple[dict, dict]:
+        # Bill each provider response once, even when a later range replaces the
+        # active translate step or a failed parse is retried from cache.
+        ensure_budget(state, "继续翻译")
+        raw, usage = provider.complete_json(system, user)
+        cost = cost_from_usage(usage, price_per_1m_input_usd, price_per_1m_output_usd)
+        if cost:
+            step["cost_usd"] = round(step["cost_usd"] + cost, 6)
+            recompute_budget(state)
+            save_state(job_dir, state)
+        return raw, usage
 
     started = time.perf_counter()
     try:
-        budget = state.get("budget") or {}
-        spent_before = float(budget.get("spent_usd") or 0.0)
+        glossary_usage = {}
         if canonical_terms is None:
-            canonical_terms, glossary_usage, glossary_cached = _glossary(
-                job_dir, folder, provider, glossary_text
+            canonical_terms, glossary_usage = _glossary(
+                job_dir, folder, provider, glossary_text, request
             )
-            glossary_cost = cost_from_usage(
-                glossary_usage,
-                price_per_1m_input_usd,
-                price_per_1m_output_usd,
-            )
-            if not glossary_cached and glossary_cost > 0:
-                budget_gate(
-                    state,
-                    spent_before + glossary_cost,
-                    "继续翻译",
-                )
-            content_fingerprint, step_fingerprint = _fingerprints(
-                canonical_terms
-            )
+            content_fingerprint, step_fingerprint = _fingerprints(canonical_terms)
             step["input_fingerprint"] = step_fingerprint
             save_state(job_dir, state)
-        else:
-            glossary_usage = {}
-            glossary_cached = True
 
         artifact = _run_translation(
             folder,
             provider,
+            request,
             start=start,
             end=end,
             context_seconds=context_seconds,
@@ -204,7 +202,6 @@ def translate_range(
             artifact=relative_artifact,
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=artifact["cost_usd"],
             summary={
                 "line_count": len(artifact["lines"]),
                 "glossary_count": len(artifact["glossary"]),
@@ -216,9 +213,6 @@ def translate_range(
             status="failed",
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=_cached_cost(
-                folder, price_per_1m_input_usd, price_per_1m_output_usd
-            ),
             error=str(exc),
         )
         recompute_budget(state)
@@ -235,6 +229,7 @@ def translate_range(
 def _run_translation(
     folder: Path,
     provider: JsonChatProvider,
+    request: ChatRequest,
     *,
     start: float,
     end: float,
@@ -269,7 +264,7 @@ def _run_translation(
                     for index, line in enumerate(pending)
                 ],
             }
-            raw, usage = provider.complete_json(
+            raw, usage = request(
                 TRANSLATE_SYSTEM, json.dumps(user_payload, ensure_ascii=False)
             )
             meta = {
@@ -333,9 +328,10 @@ def _glossary(
     folder: Path,
     provider: JsonChatProvider,
     glossary_text: str,
-) -> tuple[list[dict], dict, bool]:
+    request: ChatRequest,
+) -> tuple[list[dict], dict]:
     if not glossary_text:
-        return [], {}, True
+        return [], {}
 
     glossary_fingerprint = fingerprint(
         {
@@ -352,9 +348,9 @@ def _glossary(
         raw, meta = cached
         terms = _parse_glossary(raw)
         _write_canonical_glossary(job_dir, terms)
-        return terms, meta.get("usage") or {}, True
+        return terms, meta.get("usage") or {}
 
-    raw, usage = provider.complete_json(
+    raw, usage = request(
         GLOSSARY_SYSTEM,
         json.dumps(
             {"task": "glossary", "context": glossary_text}, ensure_ascii=False
@@ -374,7 +370,7 @@ def _glossary(
         },
     )
     _write_canonical_glossary(job_dir, terms)
-    return terms, usage, False
+    return terms, usage
 
 
 def _load_canonical_glossary(job_dir: Path) -> list[dict] | None:
@@ -490,19 +486,6 @@ def _segments_between(segments: list[dict], start: float, end: float) -> list[di
 def _join_segments(segments: list[dict], limit: int = 6000) -> str:
     text = "\n".join(segment["text"] for segment in segments)
     return text[:limit]
-
-
-def _cached_cost(folder: Path, price_in: float, price_out: float) -> float:
-    total = 0.0
-    for meta_path in (folder / "glossary.meta.json", folder / "response.meta.json"):
-        if not meta_path.is_file():
-            continue
-        try:
-            meta = read_json(meta_path)
-        except (OSError, ValueError):
-            continue
-        total += cost_from_usage(meta.get("usage") or {}, price_in, price_out)
-    return round(total, 6)
 
 
 def _result(job_dir: Path, job: dict, artifact: dict, reused: bool) -> dict:

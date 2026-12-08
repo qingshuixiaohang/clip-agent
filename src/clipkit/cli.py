@@ -301,6 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="真实转写原句或画面说明，可重复",
     )
     select.add_argument("--candidate", default=None, help="候选编号，例如 c001")
+    select.add_argument("--core", type=float, default=None, help="核心时刻在原片中的秒数")
     select.add_argument("--confidence", type=float, default=0.7)
     select.add_argument("--min-seconds", type=float, default=10.0)
     select.add_argument(
@@ -687,10 +688,11 @@ def _cmd_select(args) -> int:
             or args.end is not None
             or args.title
             or args.candidate
+            or args.core is not None
             or args.long_reason
         ):
             raise ClipkitError(
-                "--none 不能和 --start/--end/--title/--candidate/"
+                "--none 不能和 --start/--end/--title/--candidate/--core/"
                 "--long-reason 一起用"
             )
         result = reject_moment(
@@ -720,6 +722,7 @@ def _cmd_select(args) -> int:
             reason=args.reason,
             evidence=args.evidence,
             candidate_id=args.candidate,
+            core_seconds=args.core,
             confidence=args.confidence,
             min_seconds=args.min_seconds,
             max_seconds=args.max_seconds,
