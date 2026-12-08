@@ -37,6 +37,7 @@ def build_subtitles(
     max_cps: float = DEFAULT_MAX_CPS,
     font_name: str = DEFAULT_FONT,
     position: str = "bottom",
+    extend_for_readability: bool = True,
 ) -> dict:
     if max_chars < 1:
         raise ClipkitError("每行字数必须大于 0")
@@ -104,6 +105,7 @@ def build_subtitles(
             "end": end,
             "limits": limits,
             "font_name": font_name,
+            **({"extend_for_readability": False} if not extend_for_readability else {}),
             "position": position,
             "width": width,
             "height": height,
@@ -138,10 +140,10 @@ def build_subtitles(
     try:
         violations: list[dict] = []
         ja_events = _build_events(
-            lines, "ja", start, end, limits, violations
+            lines, "ja", start, end, limits, violations, extend_for_readability=extend_for_readability,
         )
         zh_events = _build_events(
-            lines, "zh", start, end, limits, violations
+            lines, "zh", start, end, limits, violations, extend_for_readability=extend_for_readability,
         )
         if not ja_events or not zh_events:
             raise ClipkitError("字幕都是空的，检查翻译结果")
@@ -215,6 +217,8 @@ def _build_events(
     clip_end: float,
     limits: dict,
     violations: list[dict],
+    *,
+    extend_for_readability: bool,
 ) -> list[dict]:
     events = []
     clip_duration = clip_end - clip_start
@@ -260,10 +264,11 @@ def _build_events(
             if index + 1 < len(events)
             else clip_duration
         )
-        needed_end = event["start"] + event["chars"] / limits["max_cps"]
-        target_end = max(event["end"], min(needed_end, max_end))
-        # 向上取整到毫秒，避免四舍五入吃掉最低显示时长后又超出语速上限。
-        event["end"] = math.ceil(round(target_end * 1000, 6)) / 1000
+        if extend_for_readability:
+            needed_end = event["start"] + event["chars"] / limits["max_cps"]
+            target_end = max(event["end"], min(needed_end, max_end))
+            # 向上取整到毫秒，避免四舍五入吃掉最低显示时长后又超出语速上限。
+            event["end"] = math.ceil(round(target_end * 1000, 6)) / 1000
         event_duration = max(0.001, event["end"] - event["start"])
         event["cps"] = round(event["chars"] / event_duration, 2)
         if event["cps"] > limits["max_cps"] + 0.01:

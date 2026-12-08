@@ -1,7 +1,7 @@
 "use strict";
 
-// The one retained interval is always in original-recording time. No preview
-// URL, edited-media time, or local file path is ever accepted as export input.
+// Kept intervals and the playhead are always in original-recording time.
+// The same ordered list drives preview and export.
 class TrimEditor {
   constructor({link, aiPlayer, aiResults}) {
     const el = (id) => document.getElementById(id);
@@ -11,7 +11,9 @@ class TrimEditor {
       heading: el("preview-heading"), tag: el("preview-tag"), caption: el("preview-caption"),
       original: el("prepare-original"),
       editor: el("trim-editor"), origin: el("trim-origin"), track: el("trim-track"),
+      rail: el("trim-rail"), segments: el("trim-segments"),
       seek: el("trim-seek"), inPoint: el("trim-in"), outPoint: el("trim-out"),
+      split: el("trim-split"), remove: el("trim-remove"),
       start: el("trim-start"), end: el("trim-end"), length: el("trim-length"),
       position: el("trim-position"), total: el("trim-total"),
       play: el("trim-play"), save: el("trim-save"), status: el("trim-status"),
@@ -20,9 +22,19 @@ class TrimEditor {
     });
     this.original.addEventListener("click", () => this.openOriginal());
     this.link.addEventListener("input", () => this.updateControls());
-    this.save.addEventListener("click", () => this.exportRange());
+    this.save.addEventListener("click", () => this.exportEdit());
     this.play.addEventListener("click", () => this.togglePlay());
     this.seek.addEventListener("input", () => this.seekTo(this.seek.valueAsNumber));
+    this.split.addEventListener("click", () => this.splitAtPosition());
+    this.remove.addEventListener("click", () => this.removeRange());
+    this.segments.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-range]");
+      if (!button || this.busy) return;
+      const index = Number(button.dataset.range);
+      this.selectRange(index);
+      this.pauseAt(this.selectedRange.start);
+      this.message(null);
+    });
     for (const bound of [this.start, this.end]) {
       bound.addEventListener("input", () => this.adjustRange());
     }
@@ -48,8 +60,15 @@ class TrimEditor {
       cancelAnimationFrame(this.frame);
       if (this.mode === "source") this.frame = requestAnimationFrame(tick);
     });
-    this.player.addEventListener("pause", () => this.updateControls());
+    this.player.addEventListener("pause", () => {
+      clearTimeout(this.cutTimer);
+      this.updateControls();
+    });
+    this.player.addEventListener("waiting", () => clearTimeout(this.cutTimer));
     this.player.addEventListener("timeupdate", () => this.updatePosition());
+    for (const event of ["playing", "seeked", "ratechange"]) {
+      this.player.addEventListener(event, () => this.scheduleCut());
+    }
   }
 
   sync(run, connected) {
@@ -58,16 +77,34 @@ class TrimEditor {
     this.updateControls();
   }
 
+  get selectedRange() {
+    return this.draft?.ranges[this.draft.selected];
+  }
+
   updateControls() {
     const locked = this.busy || !this.connected;
-    const valid = this.draft && this.readRange();
+    const valid = this.selectedRange && this.readRange();
     this.original.disabled = locked;
     for (const button of this.aiResults.querySelectorAll("[data-trim-ai]")) button.disabled = locked;
-    for (const field of [this.start, this.end, this.inPoint, this.outPoint]) field.disabled = this.busy;
+    for (const field of [this.start, this.end, this.inPoint, this.outPoint]) {
+      field.disabled = this.busy || !this.selectedRange;
+    }
+    this.segments.toggleAttribute("inert", this.busy);
     this.seek.disabled = !valid || this.busy;
-    this.play.disabled = !valid || !this.sourcePlayable;
+    this.play.disabled = !valid || !this.sourcePlayable || this.busy;
+    this.remove.disabled = !this.selectedRange || this.busy;
+    this.updateSplit();
     this.save.disabled = locked || !valid || !this.sourcePlayable;
-    this.play.textContent = this.mode === "source" && !this.player.paused ? "暂停" : "播放选段";
+    this.play.textContent = this.mode === "source" && !this.player.paused ? "暂停" : "播放保留区间";
+  }
+
+  splitIndex(position) {
+    return this.draft?.ranges.findIndex(({start, end}) => start < position && position < end) ?? -1;
+  }
+
+  updateSplit() {
+    this.split.disabled = this.busy || !this.sourcePlayable || !this.readRange() ||
+      this.splitIndex(trimRound(this.draft.position)) < 0;
   }
 
   async openOriginal() {
@@ -113,20 +150,18 @@ class TrimEditor {
       throw new Error("成片的原片区间与当前原录播不匹配，不能开剪。");
     }
     if (this.draft?.source.id !== source.id) this.sourcePlayable = false;
-    this.draft = {source, span, position: span.start};
-    for (const field of [this.start, this.end, this.seek, this.inPoint, this.outPoint]) field.max = duration;
-    this.start.value = span.start;
-    this.end.value = span.end;
+    this.draft = {source, ranges: [span], selected: 0, position: span.start};
+    for (const field of [this.seek, this.inPoint, this.outPoint]) field.max = duration;
     this.total.textContent = trimTime(duration);
-    this.origin.textContent = seed ? "来自 AI 选片记录 · 拖动两端或输入秒数，点击轨道定位。" :
-      "来自原录播 · 拖动两端或输入秒数，点击轨道定位。";
+    this.origin.textContent = `${seed ? "来自 AI 选片记录" : "来自原录播"} · 拖动边界或输入秒数。定位播放点切开，再选择要删除的区间。`;
     this.editor.hidden = false;
-    this.paintSpan();
-    this.seekTo(span.start);
+    this.paintRanges();
+    this.pauseAt(span.start);
     this.message(null);
   }
 
   readRange() {
+    if (!this.selectedRange) return null;
     const start = this.start.valueAsNumber;
     const end = this.end.valueAsNumber;
     const valid = this.start.validity.valid && this.end.validity.valid && start < end &&
@@ -135,9 +170,11 @@ class TrimEditor {
   }
 
   dragBoundary(which, value) {
-    const span = this.draft.span;
-    this.start.value = which === "start" ? Math.min(value, trimRound(span.end - 0.001)) : span.start;
-    this.end.value = which === "end" ? Math.max(value, trimRound(span.start + 0.001)) : span.end;
+    const span = this.selectedRange;
+    this.start.value = which === "start" ?
+      Math.max(Number(this.start.min), Math.min(value, trimRound(span.end - 0.001))) : span.start;
+    this.end.value = which === "end" ?
+      Math.min(Number(this.end.max), Math.max(value, trimRound(span.start + 0.001))) : span.end;
     this.adjustRange(which);
   }
 
@@ -147,53 +184,159 @@ class TrimEditor {
     if (!span) {
       if (this.mode === "source") this.player.pause();
       this.length.textContent = "—";
-      this.message("请在原片时长内设置起止时间，起点须小于终点。", true);
+      this.message("起点须小于终点，且不能超出原片或与相邻区间重叠。", true);
     } else {
-      this.draft.span = span;
-      this.paintSpan();
-      this.seekTo(which ? span[which] : this.draft.position);
+      this.draft.ranges[this.draft.selected] = span;
+      this.paintRanges();
+      this.pauseAt(which ? span[which] : Math.min(span.end, Math.max(span.start, this.draft.position)));
       this.message(null);
     }
     this.updateControls();
   }
 
-  paintSpan() {
-    const {span, source} = this.draft;
+  selectRange(index) {
+    this.draft.selected = index;
+    this.paintRanges();
+  }
+
+  paintRanges() {
+    const {ranges, selected, source} = this.draft;
+    const duration = source.duration_seconds;
+    const span = this.selectedRange;
     this.track.removeAttribute("data-invalid");
-    this.track.style.setProperty("--trim-from", `${span.start / source.duration_seconds * 100}%`);
-    this.track.style.setProperty("--trim-to", `${span.end / source.duration_seconds * 100}%`);
-    this.inPoint.value = span.start;
-    this.outPoint.value = span.end;
-    this.inPoint.setAttribute("aria-valuetext", trimTime(span.start));
-    this.outPoint.setAttribute("aria-valuetext", trimTime(span.end));
-    this.length.textContent = `保留 ${trimTime(span.end - span.start)}`;
+    this.rail.replaceChildren();
+    // Keep the same buttons when only selection/boundaries change, so keyboard focus stays put.
+    while (this.segments.childElementCount > ranges.length) this.segments.lastElementChild.remove();
+    ranges.forEach(({start, end}, i) => {
+      const block = document.createElement("span");
+      block.className = "trim-retained";
+      block.style.left = `${start / duration * 100}%`;
+      block.style.width = `${(end - start) / duration * 100}%`;
+      block.toggleAttribute("data-selected", i === selected);
+      this.rail.append(block);
+      const button = this.segments.children[i] ?? this.segments.appendChild(document.createElement("button"));
+      button.type = "button";
+      button.dataset.range = i;
+      button.textContent = `${i + 1} · ${trimTime(start)} – ${trimTime(end)}`;
+      button.setAttribute("aria-pressed", i === selected);
+    });
+    this.start.min = this.end.min = ranges[selected - 1]?.end ?? 0;
+    this.start.max = this.end.max = ranges[selected + 1]?.start ?? duration;
+    this.start.value = span?.start ?? "";
+    this.end.value = span?.end ?? "";
+    this.inPoint.value = span?.start ?? 0;
+    this.outPoint.value = span?.end ?? 0;
+    this.inPoint.setAttribute("aria-valuetext", trimTime(this.inPoint.valueAsNumber));
+    this.outPoint.setAttribute("aria-valuetext", trimTime(this.outPoint.valueAsNumber));
+    const total = ranges.reduce((sum, {start, end}) => sum + end - start, 0);
+    this.length.textContent = ranges.length ? `保留 ${trimTime(total)}` : "没有保留区间";
+    this.updateControls();
+  }
+
+  get playhead() {
+    return this.mode === "source" && !this.player.paused && !this.player.seeking ?
+      this.player.currentTime : this.draft.position;
+  }
+
+  splitAtPosition() {
+    const position = trimRound(this.playhead);
+    const index = this.splitIndex(position);
+    if (index < 0 || !this.readRange()) return;
+    const {start, end} = this.draft.ranges[index];
+    this.draft.ranges.splice(index, 1, {start, end: position}, {start: position, end});
+    this.selectRange(index + 1);
+    this.pauseAt(position);
+    this.message(null);
+  }
+
+  removeRange() {
+    const {ranges, selected} = this.draft;
+    const position = this.playhead;
+    if (!this.selectedRange) return;
+    const [removed] = ranges.splice(selected, 1);
+    this.selectRange(Math.min(selected, ranges.length - 1));
+    if (!ranges.length) {
+      if (this.mode === "source") this.player.pause();
+      this.message("没有保留区间，不能导出。可从原片或 AI 成片重新开剪。");
+      return;
+    }
+    if (position >= removed.start && position <= removed.end) {
+      if (ranges[selected]) this.setPosition(ranges[selected].start, true);
+      else this.pauseAt(ranges.at(-1).end);
+    }
+    this.scheduleCut();
+    this.message(null);
   }
 
   seekTo(position) {
+    const {ranges} = this.draft;
+    let index = ranges.findIndex(({end}) => position < end);
+    if (index < 0) index = ranges.length - 1;
+    const span = ranges[index];
+    if (!span) return;
+    if (index !== this.draft.selected) this.selectRange(index);
+    this.pauseAt(Math.min(span.end, Math.max(span.start, position)));
+  }
+
+  pauseAt(position) {
     this.monitor("source");
     this.player.pause();
+    const {ranges} = this.draft;
+    const isKept = ranges.some(({start, end}) => start <= position && position < end);
+    const ending = isKept ? null : ranges.find(({end}) => position === end);
+    // The playhead can sit exactly on an out-point while the monitor shows
+    // the preceding kept frame, not the first frame on the discarded side.
+    this.player.currentTime = ending ? Math.max(ending.start, position - 0.001) : position;
     this.setPosition(position);
   }
 
-  setPosition(position, seekVideo = true) {
-    const {span} = this.draft;
-    const bounded = Math.min(span.end, Math.max(span.start, position));
-    this.draft.position = bounded;
-    if (seekVideo) this.player.currentTime = bounded;
-    this.seek.value = trimRound(bounded);
-    this.seek.setAttribute("aria-valuetext", trimTime(bounded));
-    this.position.textContent = trimTime(bounded);
+  setPosition(position, seekVideo = false) {
+    this.draft.position = position;
+    if (seekVideo && this.mode === "source") this.player.currentTime = position;
+    this.seek.value = trimRound(position);
+    this.seek.setAttribute("aria-valuetext", trimTime(position));
+    this.position.textContent = trimTime(position);
+    this.updateSplit();
+  }
+
+  scheduleCut() {
+    clearTimeout(this.cutTimer);
+    if (this.mode !== "source" || this.player.paused || this.player.seeking || this.player.readyState < 3) return;
+    const time = this.player.currentTime;
+    const {ranges} = this.draft;
+    // requestAnimationFrame may be throttled in a background preview pane.
+    const edge = ranges.find((span, i) => time < span.end && span.end !== ranges[i + 1]?.start);
+    if (!edge) {
+      this.updatePosition();
+      return;
+    }
+    const wait = (edge.end - time - trimLead(edge)) / this.player.playbackRate;
+    this.cutTimer = setTimeout(() => {
+      this.updatePosition();
+      this.scheduleCut();
+    }, Math.max(8, wait * 1000));
   }
 
   updatePosition() {
-    if (this.mode !== "source" || this.player.readyState < 1 || this.player.seeking) return;
+    if (this.mode !== "source" || this.player.paused || this.player.seeking || this.player.readyState < 1) return;
     const time = this.player.currentTime;
-    const {end} = this.draft.span;
-    if (!this.player.paused && time >= end) {
-      this.player.pause();
-      this.setPosition(end);
+    const {ranges} = this.draft;
+    if (!ranges.length) return;
+    const index = ranges.findIndex(({end}) => time < end);
+    if (index < 0) {
+      this.pauseAt(ranges.at(-1).end);
+      return;
+    }
+    const {start, end} = ranges[index];
+    const following = ranges[index + 1];
+    if (time < start - 0.001) {
+      this.setPosition(start, true);
+    } else if (end !== following?.start && end - time <= trimLead({start, end})) {
+      // Seek one display tick ahead of a gap so a deleted frame does not flash.
+      if (following) this.setPosition(following.start, true);
+      else this.pauseAt(end);
     } else {
-      this.setPosition(time, false);
+      this.setPosition(time);
     }
   }
 
@@ -203,8 +346,9 @@ class TrimEditor {
       return;
     }
     this.monitor("source");
-    const {span, position} = this.draft;
-    this.setPosition(position >= span.end - 0.001 ? span.start : position);
+    const {ranges, position} = this.draft;
+    const next = ranges.find(({end}) => position < end);
+    this.setPosition(next ? Math.max(position, next.start) : ranges[0].start, true);
     try {
       await this.player.play();
     } catch (error) {
@@ -240,11 +384,11 @@ class TrimEditor {
     this.updateControls();
   }
 
-  async exportRange() {
-    const span = this.readRange();
-    if (!span || !this.draft) return;
+  async exportEdit() {
+    if (!this.readRange()) return;
+    const {source, ranges} = this.draft;
     await this.perform("正在准备字幕并渲染，不运行 AI 选片。", async () => {
-      let {edit} = await trimRequest("/api/trim", {source_id: this.draft.source.id, source_range: span});
+      let {edit} = await trimRequest("/api/trim", {source_id: source.id, source_ranges: ranges});
       edit = await trimWait("trim", "edit", edit, ["queued", "running"]);
       if (edit.status !== "completed") throw new Error(edit.message ?? "未能生成双语成片。");
       this.showOutput(edit);
@@ -255,8 +399,8 @@ class TrimEditor {
   showOutput(edit) {
     const row = document.createElement("li");
     const title = document.createElement("small");
-    const {start, end} = edit.source_range;
-    title.textContent = `原片 ${trimTime(start)} – ${trimTime(end)}`;
+    const ranges = edit.source_ranges.map(({start, end}) => `${trimTime(start)} – ${trimTime(end)}`);
+    title.textContent = `原片 ${ranges.join("、")}`;
     const actions = document.createElement("div");
     actions.className = "clip-actions";
     const preview = document.createElement("button");
@@ -297,6 +441,7 @@ class TrimEditor {
 }
 
 const trimRound = (seconds) => Math.round(seconds * 1000) / 1000;
+const trimLead = ({start, end}) => Math.min(0.032, (end - start) / 2);
 function trimTime(seconds) {
   const ms = Math.round(seconds * 1000);
   const hours = Math.floor(ms / 3600000);

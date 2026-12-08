@@ -32,6 +32,7 @@ def prepare_audio(
     search_window_seconds: float = 30.0,
     silence_noise_db: float = -35.0,
     silence_min_seconds: float = 0.5,
+    source_range: tuple[float, float] | None = None,
 ) -> dict:
     """抽取音频，按静音处切片，并记录进度。"""
     job = load_job(job_dir)
@@ -43,9 +44,10 @@ def prepare_audio(
         "silence_noise_db": float(silence_noise_db),
         "silence_min_seconds": float(silence_min_seconds),
     }
-    step_fingerprint = fingerprint(
-        {"video": job["input_fingerprint"], "config": config}
-    )
+    inputs = {"video": job["input_fingerprint"], "config": config}
+    if source_range is not None:
+        inputs["source_range"] = source_range
+    step_fingerprint = fingerprint(inputs)
     manifest_path = job_dir / MANIFEST_PATH
     step = state.get("steps", {}).get("audio", {})
     if (
@@ -75,7 +77,7 @@ def prepare_audio(
 
     started = time.perf_counter()
     try:
-        manifest = _build_audio(job_dir, Path(job["input"]["path"]), config)
+        manifest = _build_audio(job_dir, Path(job["input"]["path"]), config, source_range)
         step.update(
             status="done",
             artifact=MANIFEST_PATH,
@@ -104,12 +106,12 @@ def prepare_audio(
     return _result(job_dir, job, manifest, reused=False)
 
 
-def _build_audio(job_dir: Path, video: Path, config: dict) -> dict:
+def _build_audio(job_dir: Path, video: Path, config: dict, source_range: tuple[float, float] | None) -> dict:
     audio_dir = job_dir / AUDIO_DIR
     audio_dir.mkdir(parents=True, exist_ok=True)
     audio_path = job_dir / AUDIO_PATH
 
-    _extract_audio(video, audio_path)
+    _extract_audio(video, audio_path, source_range)
     duration = _wav_duration(audio_path)
     silences = _detect_silences(
         audio_path,
@@ -155,20 +157,28 @@ def _build_audio(job_dir: Path, video: Path, config: dict) -> dict:
         "chunking": config,
         "chunks": chunks,
     }
+    if source_range is not None:
+        manifest["source_range"] = source_range
     write_json(job_dir / MANIFEST_PATH, manifest)
     return manifest
 
 
-def _extract_audio(video: Path, audio_path: Path) -> None:
+def _extract_audio(video: Path, audio_path: Path, source_range: tuple[float, float] | None) -> None:
     ffmpeg = ffmpeg_path()
+    seek, limit = [], []
+    if source_range is not None:
+        start, end = source_range
+        seek, limit = ["-ss", f"{start:.3f}"], ["-t", f"{end - start:.3f}", "-map", "0:a:0"]
     result = subprocess.run(
         [
             ffmpeg,
             "-y",
             "-v",
             "error",
+            *seek,
             "-i",
             str(video),
+            *limit,
             "-vn",
             "-ac",
             "1",

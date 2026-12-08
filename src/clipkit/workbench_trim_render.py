@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from .asr import TRANSCRIPT_PATH, AsrProvider, transcribe_job
+from .asr import AsrProvider, transcribe_job
 from .audio import prepare_audio
 from .errors import ClipkitError
 from .jobio import load_job, load_state, read_json, write_json
@@ -17,13 +17,20 @@ class MissingSubtitles(ClipkitError):
 
 
 def render_trim(
-    job_dir: Path, edit_dir: Path, *, start: float, end: float,
+    job_dir: Path, edit_dir: Path, *, source_ranges: tuple[tuple[float, float], ...],
     asr: AsrProvider, llm: JsonChatProvider,
     asr_price: float, llm_prices: tuple[float, float],
 ) -> dict:
-    prepare_audio(job_dir)
-    transcribe_job(job_dir, asr, price_per_hour_usd=asr_price)
-    translation = _subtitle_data(job_dir, llm, llm_prices, start, end)
+    # A split with both sides retained does not introduce a media splice.
+    ranges: list[tuple[float, float]] = []
+    for start, end in source_ranges:
+        if ranges and ranges[-1][1] == start:
+            ranges[-1] = (ranges[-1][0], end)
+        else:
+            ranges.append((start, end))
+
+    transcripts = _trim_transcripts(job_dir, asr, asr_price, ranges)
+    translation = _subtitle_data(job_dir, llm, llm_prices, ranges, transcripts)
 
     # Rendering and subtitle state are private to the export. Neither the AI
     # selection/production record nor any earlier result is an output target.
@@ -32,39 +39,99 @@ def render_trim(
     probe = load_state(job_dir)["steps"]["probe"]
     write_json(edit_dir / "state.json", {"job_id": edit_dir.name, "steps": {"probe": probe}})
     write_json(edit_dir / "translation.json", translation)
-    subtitles = build_subtitles(edit_dir, translation_path="translation.json")
-    # The user, not the AI selector, owns these exact boundaries. Allow a
-    # clipped cue at either end rather than snapping the exported interval.
-    return render_clip(edit_dir, subtitles_path=subtitles["manifest"], output_path=edit_dir / "clip.mp4")
+    subtitles = build_subtitles(edit_dir, translation_path="translation.json", extend_for_readability=False)
+    return render_clip(edit_dir, subtitles_path=subtitles["manifest"],
+                       output_path=edit_dir / "clip.mp4", source_ranges=tuple(ranges))
+
+
+def _trim_transcripts(
+    job_dir: Path, asr: AsrProvider, price: float, ranges: list[tuple[float, float]],
+) -> list[dict]:
+    full = transcribe_job(job_dir, asr, price_per_hour_usd=price, cache_only=True)
+    if full is not None:
+        return [read_json(job_dir / full["transcript"])] * len(ranges)
+
+    # A cold manual edit submits only the retained audio. Keep the original
+    # job's billing/guards; cache the results separately from a full transcript.
+    root = job_dir / "artifacts" / "trim-asr"
+    previous = []
+    for path in root.glob("*-*"):
+        first, _, last = path.name.partition("-")
+        if first.isascii() and first.isdecimal() and last.isascii() and last.isdecimal():
+            previous.append((int(first), int(last), path))
+    previous.sort(key=lambda row: row[1] - row[0])
+    transcripts = []
+    for start, end in ranges:
+        first, last = round(start * 1000), round(end * 1000)
+        offset, scope_end = start, end
+        for old_first, old_last, scope in previous:
+            if old_first <= first and last <= old_last:
+                result = transcribe_job(job_dir, asr, price_per_hour_usd=price,
+                                        artifact_dir=scope, cache_only=True)
+                if result is not None:
+                    offset, scope_end = old_first / 1000, old_last / 1000
+                    break
+        else:
+            scope = root / f"{first}-{last}"
+            if not (scope / "job.json").is_file():
+                write_json(scope / "job.json", load_job(job_dir))
+                write_json(scope / "state.json", {"steps": {}})
+            audio = prepare_audio(scope, source_range=(start, end))
+            if not audio["chunk_count"]:
+                transcripts.append({"duration_seconds": end, "segments": []})
+                continue
+            result = transcribe_job(job_dir, asr, price_per_hour_usd=price, artifact_dir=scope)
+
+        # Keep each interval's model output separate: two overlapping cached
+        # transcriptions can disagree on where the same utterance began.
+        segments = []
+        for row in read_json(job_dir / result["transcript"])["segments"]:
+            source_start = max(offset, round(offset + row["start"], 3))
+            source_end = min(scope_end, round(offset + row["end"], 3))
+            if source_start < source_end:
+                segments.append({"start": source_start, "end": source_end, "text": row["text"]})
+        transcripts.append({"duration_seconds": scope_end, "segments": segments})
+    return transcripts
 
 
 def _subtitle_data(
-    job_dir: Path, llm: JsonChatProvider, prices: tuple[float, float], start: float, end: float,
+    job_dir: Path, llm: JsonChatProvider, prices: tuple[float, float],
+    ranges: list[tuple[float, float]], transcripts: list[dict],
 ) -> dict:
-    transcript = read_json(job_dir / TRANSCRIPT_PATH)
-    cues = [
-        (row["start"], row["end"], row["text"].strip()) for row in transcript["segments"]
-        if row["end"] > start and row["start"] < end and row["text"].strip()
+    by_range = [
+        [(row["start"], row["end"], row["text"].strip()) for row in transcript["segments"]
+         if row["end"] > start and row["start"] < end and row["text"].strip()]
+        for (start, end), transcript in zip(ranges, transcripts)
     ]
-    if not cues:
+    kept = {cue for group in by_range for cue in group}
+    if not kept:
         raise MissingSubtitles("所选区间没有日语台词，无法生成双语成片。")
-    known = _cached_cues(job_dir, llm, set(cues))
-    if all(cue in known for cue in cues):
-        return {"start": start, "end": end, "lines": [
-            {"index": i, "start": cue[0], "end": cue[1], "ja": cue[2], "zh": known[cue]}
-            for i, cue in enumerate(cues)
-        ]}
-    translated = translate_range(
-        job_dir, llm, start=start, end=end, known_source_cues=known,
-        price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1],
-    )
-    translation = read_json(job_dir / translated["artifact"])
-    translated_cues = [(row["start"], row["end"], row["ja"]) for row in translation["lines"]]
-    if translated_cues != cues:
-        raise MissingSubtitles("所选区间的双语字幕不完整，无法导出。")
-    # Transcript duration comes from the audio track, which can end early.
-    # Its cues have source times; only the original's range controls the cut.
-    return {**translation, "start": start, "end": end}
+    known = _cached_cues(job_dir, llm, kept)
+    lines = []
+    offset = 0.0
+    for (start, end), group, transcript in zip(ranges, by_range, transcripts):
+        if any(cue not in known for cue in group):
+            # The removed gap is not translation input or paid context.
+            translated = translate_range(
+                job_dir, llm, start=start, end=end, known_source_cues=known,
+                context_seconds=0, transcript=transcript,
+                price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1],
+            )
+            data = read_json(job_dir / translated["artifact"])
+            for row in data["lines"]:
+                known[row["start"], row["end"], row["ja"]] = row["zh"]
+            if any(not known.get(cue) for cue in group):
+                raise MissingSubtitles("所选区间的双语字幕不完整，无法导出。")
+        for cue in group:
+            cue_start, cue_end, ja = cue
+            lines.append({
+                "start": round(offset + max(start, cue_start) - start, 3),
+                "end": round(offset + min(end, cue_end) - start, 3),
+                "ja": ja, "zh": known[cue],
+            })
+        offset = round(offset + end - start, 3)
+    lines.sort(key=lambda row: (row["start"], row["end"]))
+    return {"start": 0, "end": offset, "lines": [dict(row, index=i) for i, row in enumerate(lines)]}
 
 
 def _cached_cues(job_dir: Path, llm: JsonChatProvider, cues: set[tuple]) -> dict[tuple, str]:

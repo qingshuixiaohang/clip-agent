@@ -70,11 +70,16 @@ class FixtureAsr:
         self._dialogue = dialogue
 
     def transcribe(self, audio_path: Path, *, language: str = "ja") -> dict:
+        # Like ASR, the fixture returns timestamps relative to the submitted WAV.
+        manifest = read_json(audio_path.with_name("chunks.json"))
+        chunk = next(item for item in manifest["chunks"] if Path(item["path"]).name == audio_path.name)
+        offset = manifest.get("source_range", [0])[0]
+        first, last = offset + chunk["start"], offset + chunk["end"]
         return {
             "language": language,
             "segments": [
-                {"start": start, "end": end, "text": ja}
-                for start, end, ja, _ in self._dialogue
+                {"start": max(start, first) - first, "end": min(end, last) - first, "text": ja}
+                for start, end, ja, _ in self._dialogue if start < last and end > first
             ],
         }
 

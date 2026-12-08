@@ -24,6 +24,7 @@ def render_clip(
     *,
     subtitles_path: str | Path | None = None,
     output_path: str | Path | None = None,
+    source_ranges: tuple[tuple[float, float], ...] | None = None,
     crf: int = 20,
     preset: str = "veryfast",
 ) -> dict:
@@ -73,6 +74,7 @@ def render_clip(
             "subtitles": hashlib.sha256(manifest_bytes).hexdigest(),
             "start": start,
             "end": end,
+            **({"source_ranges": source_ranges} if source_ranges is not None else {}),
             "crf": int(crf),
             "preset": preset,
         }
@@ -106,22 +108,21 @@ def render_clip(
     save_state(job_dir, state)
 
     started = time.perf_counter()
+    target = output if source_ranges is None else output.with_suffix(".partial.mp4")
     try:
         output.parent.mkdir(parents=True, exist_ok=True)
-        ffmpeg = ffmpeg_path()
+        inputs = (
+            _edit_inputs(video, source_ranges)
+            if source_ranges is not None else
+            ["-ss", f"{start:.3f}", "-i", str(video), "-t", f"{duration:.3f}",
+             "-vf", "subtitles=bilingual.ass"]
+        )
         command = [
-            ffmpeg,
+            ffmpeg_path(),
             "-y",
             "-v",
             "error",
-            "-ss",
-            f"{start:.3f}",
-            "-i",
-            str(video),
-            "-t",
-            f"{duration:.3f}",
-            "-vf",
-            "subtitles=bilingual.ass",
+            *inputs,
             "-c:v",
             "libx264",
             "-preset",
@@ -136,7 +137,7 @@ def render_clip(
             "192k",
             "-movflags",
             "+faststart",
-            str(output),
+            str(target),
         ]
         result = subprocess.run(
             command,
@@ -146,15 +147,18 @@ def render_clip(
             encoding="utf-8",
             errors="replace",
         )
-        if result.returncode != 0 or not output.is_file():
+        if result.returncode != 0 or not target.is_file():
             message = (
                 result.stderr.strip() or f"ffmpeg 退出码 {result.returncode}"
             )
             raise ClipkitError(f"渲染视频失败：{message}")
-        if output.stat().st_size <= 0:
+        if target.stat().st_size <= 0:
             raise ClipkitError("渲染出来的视频是空文件")
 
-        summary = _summary(output, relative_output, start, end, manifest)
+        summary = _summary(target, relative_output, start, end, manifest,
+                           exact_cut=source_ranges is not None)
+        if target != output:
+            target.replace(output)
         write_json(summary_path, summary)
         step.update(
             status="done",
@@ -178,9 +182,38 @@ def render_clip(
         if isinstance(exc, ClipkitError):
             raise
         raise ClipkitError(f"渲染失败：{exc}") from exc
+    finally:
+        if target != output:
+            target.unlink(missing_ok=True)
 
     save_state(job_dir, state)
     return _result(job_dir, job, summary, reused=False)
+
+
+def _edit_inputs(video: Path, ranges: tuple[tuple[float, float], ...]) -> list[str]:
+    inputs, graph = [], []
+    offset_ms = 0
+    for i, (start, end) in enumerate(ranges):
+        length_ms = round(end * 1000) - round(start * 1000)
+        inputs += ["-threads", "1", "-ss", f"{start:.3f}", "-i", str(video)]
+        # A separate seek avoids decoding the gap. Place each video explicitly on
+        # the output clock: concat's frame rounding must not accumulate at joins.
+        graph.append(f"[{i}:v:0]trim=end={length_ms / 1000:.3f},settb=AVTB,"
+                     f"setpts=PTS-STARTPTS+{offset_ms * 1000}[v{i}]")
+        # Cut audio to the exact sample, padding only if the original track ends
+        # before the retained range does. This keeps subsequent joins aligned.
+        graph.append(f"[{i}:a:0]aresample=48000:async=1:first_pts=0,apad,"
+                     f"atrim=end_sample={length_ms * 48},asetpts=N/SR/TB[a{i}]")
+        offset_ms += length_ms
+    video_inputs = "".join(f"[v{i}]" for i in range(len(ranges)))
+    audio_inputs = "".join(f"[a{i}]" for i in range(len(ranges)))
+    if len(ranges) > 1:
+        graph.append(f"{video_inputs}interleave=nb_inputs={len(ranges)}[joined]")
+        graph.append(f"{audio_inputs}concat=n={len(ranges)}:v=0:a=1[audio]")
+        video_inputs, audio_inputs = "[joined]", "[audio]"
+    graph.append(f"{video_inputs}subtitles=bilingual.ass[video]")
+    return [*inputs, "-filter_complex_threads", "1", "-filter_complex", ";".join(graph),
+            "-map", "[video]", "-map", audio_inputs, "-fps_mode", "vfr", "-enc_time_base:v", "1:1000"]
 
 
 def _summary(
@@ -189,11 +222,14 @@ def _summary(
     start: float,
     end: float,
     subtitle_manifest: dict,
+    *,
+    exact_cut: bool = False,
 ) -> dict:
     _, probe = probe_video(output)
     expected = end - start
     actual = float(probe.get("duration_seconds") or 0.0)
-    if abs(actual - expected) > 1.5:
+    tolerance = max(0.05, 1 / (probe.get("fps") or 24) + 0.01) if exact_cut else 1.5
+    if actual <= 0 or abs(actual - expected) > tolerance:
         raise ClipkitError(
             f"渲染时长不对：期望 {expected:.2f} 秒，实际 {actual:.2f} 秒"
         )

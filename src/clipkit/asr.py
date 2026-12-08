@@ -424,13 +424,21 @@ def transcribe_job(
     language: str = "ja",
     price_per_hour_usd: float = 0.0,
     workers: int = DEFAULT_ASR_WORKERS,
-) -> dict:
+    artifact_dir: Path | None = None,
+    cache_only: bool = False,
+) -> dict | None:
+    """Transcribe prepared audio, optionally scoped to a cut on the same job budget."""
     if workers < 1 or workers > 16:
         raise ClipkitError("并行转写数必须在 1 到 16 之间")
     job = load_job(job_dir)
     state = load_state(job_dir)
-    manifest_path = job_dir / AUDIO_MANIFEST_PATH
+    data_dir = artifact_dir or job_dir
+    artifact = (data_dir / TRANSCRIPT_PATH).relative_to(job_dir).as_posix()
+    step_name = "transcribe" if artifact_dir is None else f"transcribe:{data_dir.relative_to(job_dir).as_posix()}"
+    manifest_path = data_dir / AUDIO_MANIFEST_PATH
     if not manifest_path.is_file():
+        if cache_only:
+            return None
         raise ClipkitError("还没有音频切片，请先运行 clipkit audio")
 
     manifest_bytes = manifest_path.read_bytes()
@@ -444,14 +452,16 @@ def transcribe_job(
             "price_per_hour_usd": price_per_hour_usd,
         }
     )
-    transcript_path = job_dir / TRANSCRIPT_PATH
-    step = state.get("steps", {}).get("transcribe", {})
+    transcript_path = job_dir / artifact
+    step = state.get("steps", {}).get(step_name, {})
     if (
         step.get("status") == "done"
         and step.get("input_fingerprint") == step_fingerprint
         and transcript_path.is_file()
     ):
-        return _result(job_dir, job, read_json(transcript_path), reused=True)
+        return _result(job_dir, job, read_json(transcript_path), reused=True, artifact=artifact)
+    if cache_only:
+        return None
 
     manifest = json.loads(manifest_bytes)
     ensure_budget(state, "语音识别")
@@ -465,13 +475,13 @@ def transcribe_job(
         "cost_usd": 0.0,
         "error": None,
     }
-    state.setdefault("steps", {})["transcribe"] = step
+    state.setdefault("steps", {})[step_name] = step
     save_state(job_dir, state)
 
     started = time.perf_counter()
     try:
         transcript = _run_transcription(
-            job_dir,
+            data_dir,
             manifest,
             provider,
             language,
@@ -481,12 +491,12 @@ def transcribe_job(
         )
         step.update(
             status="done",
-            artifact=TRANSCRIPT_PATH,
+            artifact=artifact,
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
             cost_usd=transcript["cost_usd"],
             summary={
-                "transcript": TRANSCRIPT_PATH,
+                "transcript": artifact,
                 "segment_count": len(transcript["segments"]),
                 "chunk_count": len(transcript["chunks"]),
                 "cost_usd": transcript["cost_usd"],
@@ -498,7 +508,7 @@ def transcribe_job(
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
             cost_usd=_cached_cost(
-                job_dir, manifest, provider, language, price_per_hour_usd
+                data_dir, manifest, provider, language, price_per_hour_usd
             ),
             error=str(exc),
         )
@@ -510,7 +520,7 @@ def transcribe_job(
 
     recompute_budget(state)
     save_state(job_dir, state)
-    return _result(job_dir, job, transcript, reused=False)
+    return _result(job_dir, job, transcript, reused=False, artifact=artifact)
 
 
 def _run_transcription(
@@ -769,13 +779,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _result(job_dir: Path, job: dict, transcript: dict, reused: bool) -> dict:
+def _result(job_dir: Path, job: dict, transcript: dict, reused: bool, *, artifact: str) -> dict:
     return {
         "ok": True,
         "job_id": job.get("job_id", job_dir.name),
         "job_dir": str(job_dir),
         "reused": reused,
-        "transcript": TRANSCRIPT_PATH,
+        "transcript": artifact,
         "language": transcript.get("language"),
         "provider": transcript.get("provider"),
         "model": transcript.get("model"),
