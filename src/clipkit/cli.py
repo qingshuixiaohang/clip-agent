@@ -43,6 +43,16 @@ def _env_float(name: str, default: float = 0.0) -> float:
         return default
 
 
+def _env_float_optional(name: str) -> float | None:
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 def _add_asr_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--asr-provider",
@@ -313,6 +323,18 @@ def build_parser() -> argparse.ArgumentParser:
     agent.add_argument(
         "--model",
         default=os.environ.get("CLIPKIT_AGENT_MODEL") or DEFAULT_MODEL,
+    )
+    agent.add_argument(
+        "--agent-price-per-1m-input-usd",
+        type=float,
+        default=_env_float_optional("CLIPKIT_AGENT_PRICE_INPUT_PER_1M_USD"),
+        help="选片 Agent 的输入单价（美元/百万 token），默认跟随 LLM 单价",
+    )
+    agent.add_argument(
+        "--agent-price-per-1m-output-usd",
+        type=float,
+        default=_env_float_optional("CLIPKIT_AGENT_PRICE_OUTPUT_PER_1M_USD"),
+        help="选片 Agent 的输出单价（美元/百万 token），默认跟随 LLM 单价",
     )
     agent.add_argument(
         "--claude-arg",
@@ -674,6 +696,8 @@ def _cmd_agent(args) -> int:
         asr_price_per_hour_usd=args.asr_price_per_hour_usd,
         llm_price_per_1m_input_usd=args.llm_price_per_1m_input_usd,
         llm_price_per_1m_output_usd=args.llm_price_per_1m_output_usd,
+        agent_price_per_1m_input_usd=args.agent_price_per_1m_input_usd,
+        agent_price_per_1m_output_usd=args.agent_price_per_1m_output_usd,
         language=args.language,
         coarse=not args.no_coarse,
         claude_command=args.claude_command,

@@ -38,6 +38,8 @@ def run_agent(
     asr_price_per_hour_usd: float = 0.0,
     llm_price_per_1m_input_usd: float = 0.0,
     llm_price_per_1m_output_usd: float = 0.0,
+    agent_price_per_1m_input_usd: float | None = None,
+    agent_price_per_1m_output_usd: float | None = None,
     language: str = "ja",
     coarse: bool = True,
     claude_command: str = "claude",
@@ -51,6 +53,16 @@ def run_agent(
         raise ClipkitError("等待 Agent 的超时时间必须大于 0")
 
     project_root = (project_root or Path.cwd()).resolve()
+    agent_price_in = (
+        agent_price_per_1m_input_usd
+        if agent_price_per_1m_input_usd is not None
+        else llm_price_per_1m_input_usd
+    )
+    agent_price_out = (
+        agent_price_per_1m_output_usd
+        if agent_price_per_1m_output_usd is not None
+        else llm_price_per_1m_output_usd
+    )
     prepared = prepare_job(
         video,
         jobs_dir,
@@ -186,7 +198,9 @@ def run_agent(
         logs = _write_agent_logs(
             job_dir, attempt_index, prompt, stdout, stderr
         )
-        agent_info = _parse_claude_output(stdout)
+        agent_info = _parse_claude_output(
+            stdout, price_in=agent_price_in, price_out=agent_price_out
+        )
         attempt_cost = float(agent_info.get("cost_usd") or 0.0)
         total_agent_cost = round(total_agent_cost + attempt_cost, 6)
         elapsed = round(time.perf_counter() - started, 1)
@@ -204,6 +218,7 @@ def run_agent(
                 "session_id": agent_info.get("session_id"),
                 "result": agent_info.get("result"),
                 "cost_usd": attempt_cost,
+                "reported_cost_usd": agent_info.get("reported_cost_usd"),
                 "stdout_tail": stdout[-4000:],
                 "stderr_tail": stderr[-4000:],
                 "logs": logs,
@@ -521,26 +536,68 @@ def _exe_from_windows_shim(shim: str) -> str | None:
     return None
 
 
-def _parse_claude_output(stdout: str) -> dict:
+def _parse_claude_output(
+    stdout: str, *, price_in: float = 0.0, price_out: float = 0.0
+) -> dict:
     text = (stdout or "").strip()
     if not text:
-        return {"result": "", "cost_usd": 0.0}
+        return {"result": "", "cost_usd": 0.0, "reported_cost_usd": 0.0}
     try:
         payload = json.loads(text)
     except json.JSONDecodeError:
-        return {"result": text[-4000:], "cost_usd": 0.0}
+        return {
+            "result": text[-4000:],
+            "cost_usd": 0.0,
+            "reported_cost_usd": 0.0,
+        }
     if not isinstance(payload, dict):
-        return {"result": text[-4000:], "cost_usd": 0.0}
+        return {
+            "result": text[-4000:],
+            "cost_usd": 0.0,
+            "reported_cost_usd": 0.0,
+        }
     try:
-        cost = float(payload.get("total_cost_usd") or 0.0)
+        reported = float(payload.get("total_cost_usd") or 0.0)
     except (TypeError, ValueError):
-        cost = 0.0
+        reported = 0.0
+    # 代理模型下 Claude Code 的 total_cost_usd 会按未知价格高估；
+    # 配了单价就按真实 token 数重算，没配才退回它自报的数字。
+    cost = _usage_cost(payload.get("usage"), price_in, price_out)
+    if cost is None:
+        cost = reported
     return {
         "result": payload.get("result") or "",
         "session_id": payload.get("session_id"),
         "cost_usd": cost,
+        "reported_cost_usd": reported,
         "is_error": bool(payload.get("is_error")),
     }
+
+
+def _usage_cost(usage, price_in: float, price_out: float) -> float | None:
+    if not isinstance(usage, dict):
+        return None
+    if price_in <= 0 and price_out <= 0:
+        return None
+    try:
+        tokens_in = sum(
+            int(usage.get(key) or 0)
+            for key in (
+                "input_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            )
+        )
+        tokens_out = int(usage.get("output_tokens") or 0)
+    except (TypeError, ValueError):
+        return None
+    if tokens_in == 0 and tokens_out == 0:
+        return None
+    return round(
+        tokens_in * price_in / 1_000_000
+        + tokens_out * price_out / 1_000_000,
+        6,
+    )
 
 
 def _decode_timeout(value) -> str:

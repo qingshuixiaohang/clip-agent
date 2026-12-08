@@ -2,6 +2,10 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
+from clipkit.agent import _parse_claude_output
+
 
 FAKE_SELECT = """
 import json
@@ -43,6 +47,11 @@ print(
             "result": "选好了",
             "session_id": "fake-session",
             "total_cost_usd": 0.01,
+            "usage": {
+                "input_tokens": 1000,
+                "cache_read_input_tokens": 2000,
+                "output_tokens": 500,
+            },
         },
         ensure_ascii=False,
     )
@@ -164,6 +173,78 @@ def test_agent_runs_claude_and_produces(
     )
     assert record["agent"]["session_id"] == "fake-session"
     assert record["selection"]["title"] == "模拟选片"
+
+
+def test_parse_claude_output_uses_token_prices():
+    raw = json.dumps(
+        {
+            "result": "选好了",
+            "session_id": "fake-session",
+            "total_cost_usd": 9.99,
+            "usage": {
+                "input_tokens": 1000,
+                "cache_read_input_tokens": 2000,
+                "output_tokens": 500,
+            },
+        }
+    )
+
+    info = _parse_claude_output(raw, price_in=1.0, price_out=2.0)
+
+    assert info["cost_usd"] == pytest.approx(0.004)
+    assert info["reported_cost_usd"] == pytest.approx(9.99)
+
+
+def test_parse_claude_output_falls_back_to_reported_cost():
+    raw = json.dumps(
+        {
+            "result": "选好了",
+            "total_cost_usd": 9.99,
+            "usage": {"input_tokens": 1000, "output_tokens": 500},
+        }
+    )
+
+    info = _parse_claude_output(raw)
+
+    assert info["cost_usd"] == pytest.approx(9.99)
+
+
+def test_agent_charges_token_prices_not_reported_cost(
+    run_cli,
+    transcribed_job,
+    silent_video,
+    fake_asr,
+    fake_llm,
+    tmp_path,
+):
+    command = _fake_command(tmp_path, FAKE_SELECT)
+
+    result = run_cli(
+        "agent",
+        silent_video,
+        "--jobs-dir",
+        transcribed_job.parent,
+        "--claude-command",
+        command,
+        "--model",
+        "fake-model",
+        "--agent-price-per-1m-input-usd",
+        "1",
+        "--agent-price-per-1m-output-usd",
+        "2",
+        "--json",
+        env_extra=_env(fake_asr, fake_llm),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["agent"]["cost_usd"] == pytest.approx(0.004)
+    record = json.loads(
+        (transcribed_job / payload["record"]).read_text(encoding="utf-8")
+    )
+    attempt = record["agent"]["attempts"][0]
+    assert attempt["cost_usd"] == pytest.approx(0.004)
+    assert attempt["reported_cost_usd"] == pytest.approx(0.01)
 
 
 def test_agent_retries_once_after_failed_check(
