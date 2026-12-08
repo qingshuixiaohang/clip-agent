@@ -21,7 +21,7 @@ def _select(run_cli, job_dir):
     return json.loads(result.stdout)
 
 
-def _produce(run_cli, job_dir, fake_llm):
+def _produce(run_cli, job_dir, fake_llm, *extra):
     return run_cli(
         "produce",
         job_dir,
@@ -30,6 +30,7 @@ def _produce(run_cli, job_dir, fake_llm):
         "--llm-model",
         "fake-llm",
         "--json",
+        *extra,
     )
 
 
@@ -91,3 +92,24 @@ def test_produce_requires_selection(run_cli, transcribed_job, fake_llm):
 
     assert result.returncode == 1
     assert "选片" in result.stderr
+
+
+def test_produce_stops_before_render_when_subtitles_exceed_cps(
+    run_cli, transcribed_job, fake_llm
+):
+    _select(run_cli, transcribed_job)
+
+    result = _produce(
+        run_cli, transcribed_job, fake_llm, "--max-cps", "1"
+    )
+
+    assert result.returncode == 1
+    assert "语速" in result.stderr
+    clips = list((transcribed_job / "artifacts" / "clips").glob("*/clip.mp4"))
+    assert clips == []
+
+    state = json.loads(
+        (transcribed_job / "state.json").read_text(encoding="utf-8")
+    )
+    assert state["steps"]["produce"]["status"] == "failed"
+    assert state["steps"].get("render", {}).get("status") != "done"

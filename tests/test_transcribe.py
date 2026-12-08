@@ -1,8 +1,11 @@
 import json
+import threading
 import time
 from pathlib import Path
 
 import pytest
+
+from clipkit.asr import transcribe_job
 
 
 def _prepare_audio_job(run_cli, video, tmp_path):
@@ -35,6 +38,8 @@ def _transcribe(run_cli, job_dir, fake_asr):
         "fake-asr",
         "--asr-price-per-hour-usd",
         "0.6",
+        "--asr-workers",
+        "1",
         "--json",
     )
 
@@ -51,6 +56,8 @@ def _transcribe_bailian(run_cli, job_dir, fake_asr):
         "fake-bailian",
         "--asr-price-per-hour-usd",
         "0.6",
+        "--asr-workers",
+        "1",
         "--json",
     )
 
@@ -278,3 +285,48 @@ def test_transcribe_failure_resumes_without_recalling_cached_chunks(
     ]
     state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
     assert state["steps"]["transcribe"]["status"] == "done"
+
+
+def test_transcribe_runs_chunks_in_parallel(run_cli, silent_video, tmp_path):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+
+    class SlowProvider:
+        name = "slow"
+        model = "slow"
+
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def transcribe(self, audio_path, *, language="ja"):
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.2)
+                return {
+                    "segments": [
+                        {
+                            "start": 0.5,
+                            "end": 1.5,
+                            "text": audio_path.stem,
+                        }
+                    ]
+                }
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    provider = SlowProvider()
+    transcribe_job(job_dir, provider, workers=3)
+
+    assert provider.max_active >= 2
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert [segment["text"] for segment in transcript["segments"]] == [
+        "chunk_000",
+        "chunk_001",
+        "chunk_002",
+    ]

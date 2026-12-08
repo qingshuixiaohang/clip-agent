@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Protocol
 
@@ -32,6 +33,7 @@ AUDIO_MANIFEST_PATH = "artifacts/audio/chunks.json"
 
 SCHEMA_VERSION = 1
 CACHE_VERSION = 2
+DEFAULT_ASR_WORKERS = 4
 
 
 class AsrError(ClipkitError):
@@ -421,7 +423,10 @@ def transcribe_job(
     *,
     language: str = "ja",
     price_per_hour_usd: float = 0.0,
+    workers: int = DEFAULT_ASR_WORKERS,
 ) -> dict:
+    if workers < 1 or workers > 16:
+        raise ClipkitError("并行转写数必须在 1 到 16 之间")
     job = load_job(job_dir)
     state = load_state(job_dir)
     manifest_path = job_dir / AUDIO_MANIFEST_PATH
@@ -472,6 +477,7 @@ def transcribe_job(
             language,
             price_per_hour_usd,
             state,
+            workers=workers,
         )
         step.update(
             status="done",
@@ -514,17 +520,13 @@ def _run_transcription(
     language: str,
     price_per_hour_usd: float,
     state: dict,
+    *,
+    workers: int = DEFAULT_ASR_WORKERS,
 ) -> dict:
     asr_dir = job_dir / ASR_DIR
     asr_dir.mkdir(parents=True, exist_ok=True)
 
-    segments = []
-    chunk_records = []
-    total_cost = 0.0
-    new_cost = 0.0
-    budget = state.get("budget") or {}
-    spent_before = float(budget.get("spent_usd") or 0.0)
-
+    items = []
     for chunk in manifest["chunks"]:
         index = chunk["index"]
         audio_path = job_dir / chunk["path"]
@@ -534,49 +536,70 @@ def _run_transcription(
         chunk_sha = _sha256_file(audio_path)
         raw_path = asr_dir / f"chunk_{index:03d}.json"
         meta_path = asr_dir / f"chunk_{index:03d}.meta.json"
-        raw = None
-        meta = None
-        if raw_path.is_file() and meta_path.is_file():
-            try:
-                cached_raw = read_json(raw_path)
-                cached_meta = read_json(meta_path)
-            except (OSError, ValueError):
-                cached_raw = None
-                cached_meta = None
-            if (
-                cached_meta.get("cache_version") == CACHE_VERSION
-                and cached_meta.get("provider") == provider.name
-                and cached_meta.get("model") == provider.model
-                and cached_meta.get("language") == language
-                and cached_meta.get("chunk_sha256") == chunk_sha
-            ):
-                raw = cached_raw
-                meta = cached_meta
-
-        from_cache = raw is not None
-        if raw is None:
-            raw = provider.transcribe(audio_path, language=language)
-            meta = {
-                "cache_version": CACHE_VERSION,
-                "provider": provider.name,
-                "model": provider.model,
-                "language": language,
-                "chunk_index": index,
-                "chunk_sha256": chunk_sha,
-                "duration_seconds": float(chunk["duration_seconds"]),
-                "requested_at": now(),
+        raw, meta = _load_cached_chunk(
+            raw_path, meta_path, provider, language, chunk_sha
+        )
+        items.append(
+            {
+                "chunk": chunk,
+                "index": index,
+                "chunk_sha": chunk_sha,
+                "audio_path": audio_path,
+                "raw_path": raw_path,
+                "meta_path": meta_path,
+                "raw": raw,
+                "meta": meta,
+                "from_cache": raw is not None,
             }
-            write_json(raw_path, raw)
-            write_json(meta_path, meta)
+        )
 
-        duration = float(meta.get("duration_seconds") or chunk["duration_seconds"])
+    pending = [item for item in items if not item["from_cache"]]
+    if pending:
+        budget = state.get("budget") or {}
+        spent_before = float(budget.get("spent_usd") or 0.0)
+        estimated_new_cost = sum(
+            float(item["chunk"]["duration_seconds"])
+            / 3600
+            * price_per_hour_usd
+            for item in pending
+        )
+        budget_gate(
+            state, spent_before + estimated_new_cost, "继续调用语音识别"
+        )
+        if workers == 1 or len(pending) == 1:
+            for item in pending:
+                _transcribe_chunk(item, provider, language)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        _transcribe_chunk, item, provider, language
+                    ): item
+                    for item in pending
+                }
+                try:
+                    for future in as_completed(futures):
+                        future.result()
+                except Exception:
+                    for future in futures:
+                        future.cancel()
+                    raise
+
+    segments = []
+    chunk_records = []
+    total_cost = 0.0
+    for item in items:
+        chunk = item["chunk"]
+        index = item["index"]
+        raw = item["raw"]
+        meta = item["meta"]
+        from_cache = item["from_cache"]
+
+        duration = float(
+            meta.get("duration_seconds") or chunk["duration_seconds"]
+        )
         cost = round(duration / 3600 * price_per_hour_usd, 6)
         total_cost += cost
-        if not from_cache:
-            new_cost += cost
-            budget_gate(
-                state, spent_before + new_cost, "继续调用语音识别"
-            )
 
         chunk_segments = []
         for source in raw.get("segments", []):
@@ -587,15 +610,15 @@ def _run_transcription(
             end = float(source["end"]) + float(chunk["start"])
             if end <= start:
                 end = start + 0.01
-            item = {
+            segment = {
                 "index": len(segments),
                 "start": round(start, 3),
                 "end": round(end, 3),
                 "text": text,
                 "chunk_index": index,
             }
-            segments.append(item)
-            chunk_segments.append(item)
+            segments.append(segment)
+            chunk_segments.append(segment)
 
         chunk_records.append(
             {
@@ -621,6 +644,52 @@ def _run_transcription(
     }
     write_json(job_dir / TRANSCRIPT_PATH, transcript)
     return transcript
+
+
+def _load_cached_chunk(
+    raw_path: Path,
+    meta_path: Path,
+    provider: AsrProvider,
+    language: str,
+    chunk_sha: str,
+) -> tuple[dict | None, dict | None]:
+    if not raw_path.is_file() or not meta_path.is_file():
+        return None, None
+    try:
+        raw = read_json(raw_path)
+        meta = read_json(meta_path)
+    except (OSError, ValueError):
+        return None, None
+    if (
+        meta.get("cache_version") == CACHE_VERSION
+        and meta.get("provider") == provider.name
+        and meta.get("model") == provider.model
+        and meta.get("language") == language
+        and meta.get("chunk_sha256") == chunk_sha
+    ):
+        return raw, meta
+    return None, None
+
+
+def _transcribe_chunk(
+    item: dict, provider: AsrProvider, language: str
+) -> None:
+    chunk = item["chunk"]
+    raw = provider.transcribe(item["audio_path"], language=language)
+    meta = {
+        "cache_version": CACHE_VERSION,
+        "provider": provider.name,
+        "model": provider.model,
+        "language": language,
+        "chunk_index": item["index"],
+        "chunk_sha256": item["chunk_sha"],
+        "duration_seconds": float(chunk["duration_seconds"]),
+        "requested_at": now(),
+    }
+    write_json(item["raw_path"], raw)
+    write_json(item["meta_path"], meta)
+    item["raw"] = raw
+    item["meta"] = meta
 
 
 def _cached_cost(

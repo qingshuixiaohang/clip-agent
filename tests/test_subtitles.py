@@ -195,6 +195,33 @@ def test_subtitles_use_clip_relative_times(run_cli, transcribed_job):
     assert events[1]["end"] == pytest.approx(9.5, abs=0.001)
 
 
+def test_subtitles_can_place_block_at_top(run_cli, translated_job):
+    result = run_cli(
+        "subtitles",
+        translated_job,
+        "--subtitle-position",
+        "top",
+        "--json",
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert "-top/" in payload["manifest"]
+
+    manifest = json.loads(
+        (translated_job / payload["manifest"]).read_text(encoding="utf-8")
+    )
+    assert manifest["position"] == "top"
+
+    ass = (translated_job / payload["files"]["bilingual_ass"]).read_text(
+        encoding="utf-8"
+    )
+    zh_style = next(
+        line for line in ass.splitlines() if line.startswith("Style: ZH,")
+    )
+    assert zh_style.split(",")[18] == "8"
+
+
 def test_subtitles_rerun_reuses_files(run_cli, translated_job):
     first = run_cli("subtitles", translated_job, "--json")
     assert first.returncode == 0, first.stderr

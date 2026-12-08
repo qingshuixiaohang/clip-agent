@@ -7,6 +7,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .asr import DEFAULT_ASR_WORKERS
+from .coarse import DEFAULT_COARSE_WORKERS
 from .errors import ClipkitError
 from .jobio import (
     budget_remaining,
@@ -41,6 +43,8 @@ def run_agent(
     agent_price_per_1m_input_usd: float | None = None,
     agent_price_per_1m_output_usd: float | None = None,
     language: str = "ja",
+    asr_workers: int = DEFAULT_ASR_WORKERS,
+    coarse_workers: int = DEFAULT_COARSE_WORKERS,
     coarse: bool = True,
     claude_command: str = "claude",
     model: str = DEFAULT_MODEL,
@@ -72,6 +76,8 @@ def run_agent(
         llm_provider=llm_provider,
         llm_price_per_1m_input_usd=llm_price_per_1m_input_usd,
         llm_price_per_1m_output_usd=llm_price_per_1m_output_usd,
+        asr_workers=asr_workers,
+        coarse_workers=coarse_workers,
         coarse=coarse,
     )
     job_dir = Path(prepared["job_dir"])

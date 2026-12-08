@@ -1,8 +1,8 @@
 from pathlib import Path
 
-from .asr import AsrProvider, transcribe_job
+from .asr import DEFAULT_ASR_WORKERS, AsrProvider, transcribe_job
 from .audio import prepare_audio
-from .coarse import coarse_job
+from .coarse import DEFAULT_COARSE_WORKERS, coarse_job
 from .errors import ClipkitError
 from .jobs import run_job
 from .llm import ChatProvider
@@ -18,6 +18,8 @@ def prepare_job(
     llm_provider: ChatProvider | None = None,
     llm_price_per_1m_input_usd: float = 0.0,
     llm_price_per_1m_output_usd: float = 0.0,
+    asr_workers: int = DEFAULT_ASR_WORKERS,
+    coarse_workers: int = DEFAULT_COARSE_WORKERS,
     coarse: bool = True,
 ) -> dict:
     """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
@@ -32,6 +34,7 @@ def prepare_job(
         asr_provider,
         language=language,
         price_per_hour_usd=asr_price_per_hour_usd,
+        workers=asr_workers,
     )
     coarse_result = None
     if coarse and llm_provider is not None:
@@ -40,6 +43,7 @@ def prepare_job(
             llm_provider,
             price_per_1m_input_usd=llm_price_per_1m_input_usd,
             price_per_1m_output_usd=llm_price_per_1m_output_usd,
+            workers=coarse_workers,
         )
     return {
         "ok": True,

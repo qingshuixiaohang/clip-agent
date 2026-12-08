@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from .checks import check_job
+from .errors import ClipkitError
 from .jobio import (
     load_job,
     load_state,
@@ -37,6 +38,7 @@ def produce_job(
     max_chars: int = DEFAULT_MAX_CHARS,
     max_lines: int = DEFAULT_MAX_LINES,
     max_cps: float = DEFAULT_MAX_CPS,
+    subtitle_position: str = "bottom",
     crf: int = 20,
     preset: str = "veryfast",
     silent_db: float = -45.0,
@@ -75,7 +77,14 @@ def produce_job(
             max_lines=max_lines,
             max_cps=max_cps,
             font_name=font_name,
+            position=subtitle_position,
         )
+        if subtitles.get("cps_violation_count"):
+            raise ClipkitError(
+                f"字幕有 {subtitles['cps_violation_count']} 条超过语速上限"
+                f"（{max_cps:g} 字/秒），已停止渲染；"
+                "请把片段边界对齐到句子，或提高 --max-cps"
+            )
         rendered = render_clip(
             job_dir,
             subtitles_path=subtitles["manifest"],

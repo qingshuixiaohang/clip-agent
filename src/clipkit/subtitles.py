@@ -36,6 +36,7 @@ def build_subtitles(
     max_lines: int = DEFAULT_MAX_LINES,
     max_cps: float = DEFAULT_MAX_CPS,
     font_name: str = DEFAULT_FONT,
+    position: str = "bottom",
 ) -> dict:
     if max_chars < 1:
         raise ClipkitError("每行字数必须大于 0")
@@ -43,6 +44,8 @@ def build_subtitles(
         raise ClipkitError("每屏行数必须大于 0")
     if max_cps <= 0:
         raise ClipkitError("每秒字数上限必须大于 0")
+    if position not in ("bottom", "top"):
+        raise ClipkitError("字幕位置只能是 bottom 或 top")
 
     job = load_job(job_dir)
     state = load_state(job_dir)
@@ -83,6 +86,8 @@ def build_subtitles(
         f"{int(round(end * 1000)):09d}-"
         f"l{max_chars}x{max_lines}c{int(round(max_cps * 10)):03d}"
     )
+    if position != "bottom":
+        key += f"-{position}"
     folder = job_dir / SUBTITLES_DIR / key
     relative_folder = folder.relative_to(job_dir).as_posix()
     manifest_path = folder / "manifest.json"
@@ -99,6 +104,7 @@ def build_subtitles(
             "end": end,
             "limits": limits,
             "font_name": font_name,
+            "position": position,
             "width": width,
             "height": height,
         }
@@ -150,6 +156,7 @@ def build_subtitles(
             width=width,
             height=height,
             font_name=font_name,
+            position=position,
         )
 
         max_observed = max(
@@ -163,6 +170,7 @@ def build_subtitles(
             "end": end,
             "duration_seconds": round(end - start, 3),
             "limits": limits,
+            "position": position,
             "font": {"name": font_name, **font_sizes},
             "files": files,
             "event_count": {
@@ -310,6 +318,7 @@ def _write_ass(
     width: int,
     height: int,
     font_name: str,
+    position: str = "bottom",
 ) -> dict:
     subs = pysubs2.SSAFile()
     subs.info["PlayResX"] = str(width)
@@ -319,10 +328,18 @@ def _write_ass(
 
     base_size = max(16, round(height * 0.038))
     ja_size = max(12, round(base_size * 0.78))
-    # 双语字幕整体压在画面最底部；日语行紧贴中文行上方，
-    # 避免顶到画面中下方常见的游戏内嵌字幕。
-    zh_margin = max(8, round(height * 0.012))
-    ja_margin = zh_margin + base_size + max(6, round(base_size * 0.15))
+    edge_margin = max(8, round(height * 0.012))
+    gap = max(6, round(base_size * 0.15))
+    # 默认压在画面最底部，避开游戏内嵌字幕；剧情旁白常常占满底部，
+    # 这时可以用 top 把双语字幕移到画面上方。
+    if position == "top":
+        ja_margin = edge_margin
+        zh_margin = edge_margin + ja_size + gap
+        alignment = pysubs2.Alignment.TOP_CENTER
+    else:
+        zh_margin = edge_margin
+        ja_margin = edge_margin + base_size + gap
+        alignment = pysubs2.Alignment.BOTTOM_CENTER
     side_margin = max(10, round(width * 0.04))
     outline = max(1.0, round(base_size * 0.055, 1))
 
@@ -337,7 +354,7 @@ def _write_ass(
             borderstyle=1,
             outline=outline,
             shadow=0.0,
-            alignment=pysubs2.Alignment.BOTTOM_CENTER,
+            alignment=alignment,
             marginl=side_margin,
             marginr=side_margin,
             marginv=marginv,

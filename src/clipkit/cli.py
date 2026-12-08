@@ -7,6 +7,7 @@ from pathlib import Path
 from . import __version__
 from .agent import DEFAULT_MODEL, run_agent
 from .asr import (
+    DEFAULT_ASR_WORKERS,
     AsrProvider,
     BailianAsrProvider,
     HttpAsrProvider,
@@ -14,7 +15,7 @@ from .asr import (
 )
 from .audio import prepare_audio
 from .checks import check_job
-from .coarse import coarse_job
+from .coarse import DEFAULT_COARSE_WORKERS, coarse_job
 from .doctor import doctor
 from .errors import ClipkitError
 from .frames import extract_frames
@@ -80,6 +81,12 @@ def _add_asr_args(parser: argparse.ArgumentParser) -> None:
         "--asr-price-per-hour-usd",
         type=float,
         default=_env_float("CLIPKIT_ASR_PRICE_PER_HOUR_USD"),
+    )
+    parser.add_argument(
+        "--asr-workers",
+        type=int,
+        default=DEFAULT_ASR_WORKERS,
+        help="并行转写的音频块数，默认 4；遇到限流可调小到 1",
     )
     parser.add_argument("--language", default="ja")
 
@@ -166,6 +173,12 @@ def build_parser() -> argparse.ArgumentParser:
     coarse.add_argument("--overlap-seconds", type=float, default=60.0)
     coarse.add_argument("--top", type=int, default=15)
     coarse.add_argument("--batch-size", type=int, default=10)
+    coarse.add_argument(
+        "--coarse-workers",
+        type=int,
+        default=DEFAULT_COARSE_WORKERS,
+        help="并行粗筛的批次数，默认 4；遇到限流可调小到 1",
+    )
     coarse.add_argument("--json", action="store_true", dest="as_json")
 
     frames = sub.add_parser("frames", help="按时间范围抽若干帧给 Agent 看画面")
@@ -215,6 +228,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-cps", type=float, default=DEFAULT_MAX_CPS, help="每秒最多几个字"
     )
     subtitles.add_argument("--font", default=DEFAULT_FONT, help="字幕字体名")
+    subtitles.add_argument(
+        "--subtitle-position",
+        choices=("bottom", "top"),
+        default="bottom",
+        help="双语字幕放画面底部还是顶部，默认 bottom",
+    )
     subtitles.add_argument("--json", action="store_true", dest="as_json")
 
     render = sub.add_parser("render", help="剪出片段并烧录双语字幕")
@@ -254,6 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_llm_args(prepare)
     prepare.add_argument(
         "--no-coarse", action="store_true", help="跳过粗筛，直接看整场转写"
+    )
+    prepare.add_argument(
+        "--coarse-workers",
+        type=int,
+        default=DEFAULT_COARSE_WORKERS,
+        help="并行粗筛的批次数，默认 4",
     )
     prepare.add_argument("--json", action="store_true", dest="as_json")
 
@@ -301,6 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     produce.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
     produce.add_argument("--max-lines", type=int, default=DEFAULT_MAX_LINES)
     produce.add_argument("--max-cps", type=float, default=DEFAULT_MAX_CPS)
+    produce.add_argument(
+        "--subtitle-position",
+        choices=("bottom", "top"),
+        default="bottom",
+        help="双语字幕放画面底部还是顶部，默认 bottom",
+    )
     produce.add_argument("--crf", type=int, default=20)
     produce.add_argument("--preset", default="veryfast")
     produce.add_argument("--silent-db", type=float, default=-45.0)
@@ -315,6 +346,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_asr_args(agent)
     _add_llm_args(agent)
     agent.add_argument("--no-coarse", action="store_true")
+    agent.add_argument(
+        "--coarse-workers",
+        type=int,
+        default=DEFAULT_COARSE_WORKERS,
+        help="并行粗筛的批次数，默认 4",
+    )
     agent.add_argument(
         "--claude-command",
         default=os.environ.get("CLIPKIT_CLAUDE_COMMAND") or "claude",
@@ -450,6 +487,7 @@ def _cmd_transcribe(args) -> int:
         provider,
         language=args.language,
         price_per_hour_usd=args.asr_price_per_hour_usd,
+        workers=args.asr_workers,
     )
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -487,6 +525,7 @@ def _cmd_coarse(args) -> int:
         batch_size=args.batch_size,
         price_per_1m_input_usd=args.llm_price_per_1m_input_usd,
         price_per_1m_output_usd=args.llm_price_per_1m_output_usd,
+        workers=args.coarse_workers,
     )
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -549,6 +588,7 @@ def _cmd_subtitles(args) -> int:
         max_lines=args.max_lines,
         max_cps=args.max_cps,
         font_name=args.font,
+        position=args.subtitle_position,
     )
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -602,6 +642,8 @@ def _cmd_prepare(args) -> int:
         llm_provider=llm_provider,
         llm_price_per_1m_input_usd=args.llm_price_per_1m_input_usd,
         llm_price_per_1m_output_usd=args.llm_price_per_1m_output_usd,
+        asr_workers=args.asr_workers,
+        coarse_workers=args.coarse_workers,
         coarse=not args.no_coarse,
     )
     if args.as_json:
@@ -675,6 +717,7 @@ def _cmd_produce(args) -> int:
         max_chars=args.max_chars,
         max_lines=args.max_lines,
         max_cps=args.max_cps,
+        subtitle_position=args.subtitle_position,
         crf=args.crf,
         preset=args.preset,
         silent_db=args.silent_db,
@@ -699,6 +742,8 @@ def _cmd_agent(args) -> int:
         agent_price_per_1m_input_usd=args.agent_price_per_1m_input_usd,
         agent_price_per_1m_output_usd=args.agent_price_per_1m_output_usd,
         language=args.language,
+        asr_workers=args.asr_workers,
+        coarse_workers=args.coarse_workers,
         coarse=not args.no_coarse,
         claude_command=args.claude_command,
         model=args.model,

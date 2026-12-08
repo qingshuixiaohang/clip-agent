@@ -1,5 +1,8 @@
 import json
+import threading
 import time
+
+from clipkit.coarse import coarse_job
 
 
 def _coarse(run_cli, job_dir, fake_llm, *extra):
@@ -21,6 +24,8 @@ def _coarse(run_cli, job_dir, fake_llm, *extra):
         "--llm-price-per-1m-input-usd",
         "1",
         "--llm-price-per-1m-output-usd",
+        "1",
+        "--coarse-workers",
         "1",
         "--json",
         *extra,
@@ -112,3 +117,52 @@ def test_coarse_failure_resumes_without_recalling_cached_batch(
         (transcribed_job / "state.json").read_text(encoding="utf-8")
     )
     assert state["steps"]["coarse"]["status"] == "done"
+
+
+def test_coarse_runs_batches_in_parallel(run_cli, transcribed_job):
+    class SlowProvider:
+        name = "slow"
+        model = "slow"
+
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.active = 0
+            self.max_active = 0
+
+        def complete_json(self, system, user):
+            payload = json.loads(user)
+            with self.lock:
+                self.active += 1
+                self.max_active = max(self.max_active, self.active)
+            try:
+                time.sleep(0.2)
+                scores = [
+                    {
+                        "id": window["id"],
+                        "score": 50,
+                        "reason": f"模拟理由 {window['id']}",
+                    }
+                    for window in payload["windows"]
+                ]
+                return {"scores": scores}, {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                }
+            finally:
+                with self.lock:
+                    self.active -= 1
+
+    provider = SlowProvider()
+    result = coarse_job(
+        transcribed_job,
+        provider,
+        window_seconds=4,
+        overlap_seconds=1.5,
+        top=3,
+        batch_size=1,
+        workers=3,
+    )
+
+    assert provider.max_active >= 2
+    assert result["window_count"] == 4
+    assert result["candidate_count"] == 3
