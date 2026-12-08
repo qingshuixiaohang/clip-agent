@@ -14,7 +14,7 @@
         <span class="brand-icon" aria-hidden="true">▷</span>
         <span><span class="product-name">剪辑台</span><span class="product-caption">CLIP AGENT / WORKBENCH</span></span>
       </div>
-      <span class="badge"><span class="dot" aria-hidden="true"></span> 本机 · 测试模式</span>
+      <span class="badge"><span class="dot" aria-hidden="true"></span> <span id="source-mode">本机 · 公开录播</span></span>
     </div>
   </header>
   <main class="workbench">
@@ -42,7 +42,11 @@
         <label for="link">B 站录播链接</label>
         <div class="source-field">
           <input id="link" type="url" required placeholder="https://www.bilibili.com/video/…" autocomplete="off" spellcheck="false" maxlength="512">
-          <button id="fill-fixture" class="link-button" type="button" disabled>填入测试链接</button>
+          <button id="fill-fixture" class="link-button" type="button" hidden disabled>填入测试链接</button>
+        </div>
+        <div id="page-picker" hidden>
+          <label for="source-page">选择要下载的一 P</label>
+          <select id="source-page" required disabled></select>
         </div>
         <div class="submit-row">
           <div class="count-field">
@@ -51,7 +55,7 @@
           </div>
           <button id="start" class="primary" type="submit" disabled>一键剪</button>
         </div>
-        <p class="fixture-note">测试链接不会联网。使用合成音画和固定双语台词。</p>
+        <p class="fixture-note" id="source-note">仅下载选中的公开分 P，下载完成后才开始付费备料。请仅使用有权处理的录播。</p>
         <p id="request-error" class="error" role="alert" hidden></p>
       </form>
       <div class="progress">
@@ -75,7 +79,10 @@
     <section class="panel editor-space" aria-labelledby="editor-heading">
       <p class="kicker">WORKSPACE</p>
       <h2 id="editor-heading">剪辑工作区</h2>
-      <p>此处预留给原片区间和手动剪辑。当前仅支持一键剪。</p>
+      <details id="source-preview" hidden>
+        <summary>原录播预览</summary>
+        <div class="screen"><video id="source-player" controls playsinline preload="none" aria-label="原录播预览"></video></div>
+      </details>
     </section>
   </main>
 </body>

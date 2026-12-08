@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from .asr import TRANSCRIPT_PATH, AsrProvider
+from .asr import DEFAULT_ASR_WORKERS, TRANSCRIPT_PATH, AsrProvider
 from .coarse import CANDIDATES_PATH
 from .errors import ClipkitError
 from .jobio import load_job, load_state, read_json, write_json
@@ -46,9 +46,26 @@ class SourceRef:
     page: int
 
 
+class RecordingError(ClipkitError):
+    """A source adapter's display-safe error, not an upstream message."""
+
+
+@dataclass(frozen=True)
+class SourcePage:
+    page: int
+    title: str
+    link: str
+
+
+class PageChoiceRequired(RecordingError):
+    def __init__(self, pages: tuple[SourcePage, ...]):
+        super().__init__("此录播有多个分 P，请选择一 P。")
+        self.pages = pages
+
+
 class RecordingSource(Protocol):
     def resolve(self, link: str) -> SourceRef | None:
-        """Validate and canonicalize the link locally; don't fetch in the request."""
+        """Resolve one recording using only validation and bounded metadata I/O."""
         ...
 
     def acquire(self, source: SourceRef, destination: Path) -> None:
@@ -100,6 +117,7 @@ class _Run:
     started: list[str] = field(default_factory=list)
     clip: _Clip | None = None
     message: str | None = None
+    source_ready: bool = False
 
     def snapshot(self) -> dict:
         def stage_status(stage: str) -> str:
@@ -116,6 +134,9 @@ class _Run:
         return {
             "id": self.id,
             "source_id": self.source_id,
+            "source_preview_url": (
+                f"/media/{self.id}/source/{self.source_id}.mp4" if self.source_ready else None
+            ),
             "link": self.source.link,
             "status": self.status,
             "count": 1,
@@ -124,6 +145,13 @@ class _Run:
             "clips": clips,
             "message": self.message,
         }
+
+
+@dataclass(frozen=True)
+class ModelPrices:
+    asr_per_hour: float = 0.0
+    chat_input_per_1m: float = 0.0
+    chat_output_per_1m: float = 0.0
 
 
 class Workbench:
@@ -136,8 +164,14 @@ class Workbench:
         llm: JsonChatProvider,
         select: Callable[[Path], None],
         fixture_link: str | None = None,
+        prices: ModelPrices = ModelPrices(),
+        asr_workers: int = DEFAULT_ASR_WORKERS,
+        language: str = "ja",
     ):
         self.runs_dir = runs_dir.resolve()
+        self._prices = prices
+        self._asr_workers = asr_workers
+        self._language = language
         self.fixture_link = fixture_link
         self._source = source
         self._asr = asr
@@ -147,6 +181,7 @@ class Workbench:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipkit-workbench")
         self._current: _Run | None = None
         self._media: dict[tuple[str, str], Path] = {}
+        self._originals: dict[tuple[str, str], Path] = {}
 
     def __enter__(self):
         return self
@@ -161,20 +196,39 @@ class Workbench:
     def start(self, link: object, count: object) -> dict:
         if type(count) is not int or count != 1:
             raise InvalidRun("当前只支持指定成片数为 1。")
-        source = self._source.resolve(link.strip()) if isinstance(link, str) else None
+        with self._lock:
+            self._ensure_idle()
+        try:
+            source = self._source.resolve(link.strip()) if isinstance(link, str) else None
+        except PageChoiceRequired:
+            raise
+        except RecordingError as exc:
+            raise InvalidRun(str(exc)) from exc
+        except Exception:
+            LOGGER.exception("无法解析录播来源")
+            raise InvalidRun("无法读取录播信息，请稍后重试。") from None
         if source is None:
             raise InvalidRun("当前只支持页面提供的 B 站测试录播链接。")
         with self._lock:
-            if self._current and self._current.status in ACTIVE:
-                raise BusyRun("已有一键剪正在处理，请等待本次任务结束。")
+            self._ensure_idle()
             run = _Run(uuid4().hex, source)
             self._worker.submit(self._process, run)
             self._current = run
             return run.snapshot()
 
+    def _ensure_idle(self) -> None:
+        if self._current and self._current.status in ACTIVE:
+            raise BusyRun("已有一键剪正在处理，请等待本次任务结束。")
+
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
+        return self._registered_path(self._media, run_id, clip_id)
+
+    def source_path(self, run_id: str, source_id: str) -> Path | None:
+        return self._registered_path(self._originals, run_id, source_id)
+
+    def _registered_path(self, registry: dict, run_id: str, media_id: str) -> Path | None:
         with self._lock:
-            path = self._media.get((run_id, clip_id))
+            path = registry.get((run_id, media_id))
         if path is None:
             return None
         try:
@@ -209,10 +263,19 @@ class Workbench:
                 },
             }
             write_json(journal, manifest)
+            with self._lock:
+                self._originals[run.id, run.source_id] = source_path
+                run.source_ready = True
 
             prepared = prepare_job(
                 source_path, run_dir / "jobs", asr_provider=self._asr,
+                asr_price_per_hour_usd=self._prices.asr_per_hour,
+                asr_workers=self._asr_workers, language=self._language,
                 llm_provider=self._llm, on_stage=enter_stage,
+                llm_price_per_1m_input_usd=self._prices.chat_input_per_1m,
+                llm_price_per_1m_output_usd=self._prices.chat_output_per_1m,
+                # Check each paid batch before dispatching the next one.
+                coarse_workers=1,
             )
             job_dir = Path(prepared["job_dir"])
             relative_job = job_dir.relative_to(run_dir).as_posix()
@@ -248,7 +311,11 @@ class Workbench:
                 return
             selection = _Selection(selection_id, selected["title"], selected["start"], selected["end"])
 
-            result = produce_job(job_dir, self._llm, on_stage=enter_stage)
+            result = produce_job(
+                job_dir, self._llm, on_stage=enter_stage,
+                price_per_1m_input_usd=self._prices.chat_input_per_1m,
+                price_per_1m_output_usd=self._prices.chat_output_per_1m,
+            )
             check = result["check"]
             if not check["ok"]:
                 reasons = "、".join(
@@ -270,6 +337,8 @@ class Workbench:
                 self._media[run.id, clip.id] = path
                 run.clip = clip
                 run.status = "completed"
+        except RecordingError as exc:
+            self._fail(run, str(exc))
         except Exception:
             LOGGER.exception("剪辑台任务 %s 在 %s 阶段失败", run.id, run.started[-1])
             self._fail(run, "此阶段处理失败，没有交付。可在启动剪辑台的终端查看详细信息。")

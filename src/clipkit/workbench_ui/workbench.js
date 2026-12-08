@@ -7,8 +7,10 @@ const link = $("link");
 const count = $("count");
 const start = $("start");
 const fillFixture = $("fill-fixture");
+const sourcePage = $("source-page");
+const original = $("source-player");
 const labels = {
-  source: "准备录播", probe: "读取媒体信息", audio: "抽取音频", transcribe: "日语转写",
+  source: "下载原录播", probe: "读取媒体信息", audio: "抽取音频", transcribe: "日语转写",
   coarse: "粗筛", select: "Agent 选片", translate: "翻译", subtitles: "生成字幕",
   render: "FFmpeg 渲染", check: "成片自检",
 };
@@ -23,8 +25,9 @@ const stageItems = new Map(Object.entries(labels).map(([id, label]) => {
   name.textContent = label;
   row.append(name, status);
   $("stages").append(row);
-  return [id, {row, status}];
+  return [id, {row, name, status}];
 }));
+const pageLinks = new Map();
 let fixtureLink = null;
 let connectionReady = false;
 let submitting = false;
@@ -36,6 +39,7 @@ function syncForm() {
   const locked = submitting || active;
   link.disabled = count.disabled = locked;
   fillFixture.disabled = locked || !fixtureLink;
+  sourcePage.disabled = locked || !pageLinks.size;
   start.disabled = locked || !connectionReady;
   start.textContent = active ? "正在处理" : "一键剪";
 }
@@ -45,14 +49,36 @@ function showError(message) {
   $("request-error").textContent = message || "";
 }
 
+function showPages(pages = []) {
+  pageLinks.clear();
+  sourcePage.replaceChildren(new Option("请选择一 P", ""));
+  for (const {page, title, link} of pages) {
+    const number = String(page);
+    pageLinks.set(number, link);
+    sourcePage.add(new Option(`P${number} · ${title}`, number));
+  }
+  $("page-picker").hidden = !pageLinks.size;
+}
+
 function render(run) {
   if (JSON.stringify(run) === JSON.stringify(current)) {
     syncForm();
     return;
   }
   if (run && run.id !== current?.id) {
+    showPages();
     link.value = run.link;
     count.value = run.count;
+  }
+  const originalUrl = run?.source_preview_url ?? null;
+  $("source-preview").hidden = !originalUrl;
+  if (originalUrl !== (current?.source_preview_url ?? null)) {
+    if (originalUrl) original.src = originalUrl;
+    else {
+      original.removeAttribute("src");
+      original.load();
+      $("source-preview").open = false;
+    }
   }
   current = run;
   const clip = run?.clips[0];
@@ -98,7 +124,16 @@ async function refresh() {
     const data = await response.json();
     if (version !== requestVersion || submitting) return;
     if (!connectionReady) showError(null);
-    fixtureLink = data.fixture_link;
+    if (!connectionReady || fixtureLink !== data.fixture_link) {
+      fixtureLink = data.fixture_link;
+      fillFixture.hidden = !fixtureLink;
+      if (fixtureLink) {
+        $("source-mode").textContent = "本机 · 测试模式";
+        $("source-note").textContent = "测试链接不会联网。使用合成音画和固定双语台词。";
+        labels.source = "准备测试录播";
+        stageItems.get("source").name.textContent = labels.source;
+      }
+    }
     connectionReady = true;
     render(data.run);
   } catch {
@@ -111,14 +146,22 @@ async function refresh() {
   }
 }
 
+link.addEventListener("input", () => {
+  showPages();
+  showError(null);
+  syncForm();
+});
 fillFixture.addEventListener("click", () => {
   link.value = fixtureLink;
+  link.dispatchEvent(new Event("input"));
   link.focus();
 });
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (start.disabled) return;
-  const body = JSON.stringify({link: link.value.trim(), count: count.valueAsNumber});
+  const selectedLink = pageLinks.size ? pageLinks.get(sourcePage.value) : link.value.trim();
+  if (!selectedLink) return;
+  const body = JSON.stringify({link: selectedLink, count: count.valueAsNumber});
   requestVersion += 1;
   submitting = true;
   showError(null);
@@ -126,8 +169,13 @@ form.addEventListener("submit", async (event) => {
   try {
     const response = await fetch("/api/run", {method: "POST", headers: {"Content-Type": "application/json"}, body});
     const data = await response.json();
-    if (response.ok) render(data.run);
-    else showError(data.error);
+    if (response.ok) {
+      render(data.run);
+    } else if (response.status === 422 && Array.isArray(data.pages)) {
+      showPages(data.pages);
+    } else {
+      showError(data.error);
+    }
   } catch {
     showError("未收到提交结果，正在刷新本机任务状态。");
   } finally {

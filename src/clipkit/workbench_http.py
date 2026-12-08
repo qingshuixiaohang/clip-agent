@@ -3,10 +3,11 @@
 import json
 import os
 import re
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .workbench import BusyRun, InvalidRun, Workbench
+from .workbench import BusyRun, InvalidRun, PageChoiceRequired, Workbench
 
 _ASSETS = Path(__file__).with_name("workbench_ui")
 _PAGES = {
@@ -15,6 +16,7 @@ _PAGES = {
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
 }
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
+_SOURCE_ROUTE = re.compile(r"/media/([0-9a-f]{32})/source/([0-9a-f]{32})\.mp4")
 _MAX_BODY_BYTES = 4096
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -56,7 +58,13 @@ class _Handler(BaseHTTPRequestHandler):
             return
         match = _MEDIA_ROUTE.fullmatch(self.path)
         if match:
-            self._serve_mp4(*match.groups())
+            run_id, clip_id, download = match.groups()
+            path = self.server.workbench.media_path(run_id, clip_id)
+            self._serve_mp4(path, f"clip-{clip_id[:8]}.mp4" if download else None)
+            return
+        match = _SOURCE_ROUTE.fullmatch(self.path)
+        if match:
+            self._serve_mp4(self.server.workbench.source_path(*match.groups()))
             return
         self._send_json(404, {"error": "找不到此剪辑台资源。"})
 
@@ -99,6 +107,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             run = self.server.workbench.start(payload["link"], payload["count"])
+        except PageChoiceRequired as exc:
+            self._send_json(422, {"pages": [asdict(page) for page in exc.pages], "error": str(exc)})
         except InvalidRun as exc:
             self._send_json(400, {"error": str(exc)})
         except BusyRun as exc:
@@ -119,15 +129,14 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _serve_mp4(self, run_id: str, clip_id: str, download: str | None) -> None:
-        path = self.server.workbench.media_path(run_id, clip_id)
+    def _serve_mp4(self, path: Path | None, download_name: str | None = None) -> None:
         if path is None:
-            self._send_json(404, {"error": "此成片不可用。"})
+            self._send_json(404, {"error": "此媒体不可用。"})
             return
         try:
             media = path.open("rb")
         except OSError:
-            self._send_json(404, {"error": "此成片不可用。"})
+            self._send_json(404, {"error": "此媒体不可用。"})
             return
         with media:
             size = os.fstat(media.fileno()).st_size
@@ -148,8 +157,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._headers(206, "video/mp4", length)
                 self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Accept-Ranges", "bytes")
-            if download:
-                self.send_header("Content-Disposition", f'attachment; filename="clip-{clip_id[:8]}.mp4"')
+            if download_name:
+                self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
             self.end_headers()
             if self.command == "HEAD":
                 return
