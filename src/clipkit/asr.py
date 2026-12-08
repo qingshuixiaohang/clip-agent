@@ -431,6 +431,7 @@ def transcribe_job(
     manifest_bytes = manifest_path.read_bytes()
     step_fingerprint = fingerprint(
         {
+            "cache_version": CACHE_VERSION,
             "audio": hashlib.sha256(manifest_bytes).hexdigest(),
             "provider": provider.name,
             "model": provider.model,
