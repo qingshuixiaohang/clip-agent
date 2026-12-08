@@ -17,7 +17,7 @@ from .jobio import (
 
 SUBTITLES_DIR = "artifacts/subtitles"
 SCHEMA_VERSION = 1
-CACHE_VERSION = 2
+CACHE_VERSION = 4
 # 字幕时间轴一律相对成片起点；短句允许最多 0.1 秒显示余量（轻微压到下一句开头）。
 OVERLAP_GRACE_SECONDS = 0.1
 DEFAULT_MAX_CHARS = 16
@@ -316,8 +316,10 @@ def _write_ass(
 
     base_size = max(16, round(height * 0.038))
     ja_size = max(12, round(base_size * 0.78))
-    zh_margin = max(10, round(base_size * 0.7))
-    ja_margin = zh_margin + base_size * 2 + max(6, round(base_size * 0.3))
+    # 双语字幕整体压在画面最底部；日语行紧贴中文行上方，
+    # 避免顶到画面中下方常见的游戏内嵌字幕。
+    zh_margin = max(8, round(height * 0.012))
+    ja_margin = zh_margin + base_size + max(6, round(base_size * 0.15))
     side_margin = max(10, round(width * 0.04))
     outline = max(1.0, round(base_size * 0.055, 1))
 
