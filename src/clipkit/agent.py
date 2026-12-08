@@ -12,8 +12,9 @@ from pathlib import Path
 
 from .asr import DEFAULT_ASR_WORKERS
 from .coarse import DEFAULT_COARSE_WORKERS
-from .errors import BudgetExceeded, ClipkitError
+from .errors import BudgetExceeded, ClipkitError, ProviderError
 from .jobio import (
+    budget_approved,
     budget_remaining,
     ensure_budget,
     fingerprint,
@@ -341,6 +342,7 @@ def select_with_agent(
     state = load_state(job_dir)
     previous = state["steps"].get("agent", {}) if batch else {}
     spent = previous.get("cost_usd", 0.0)
+    maximum = state["budget"].get("agent_limit_usd", max_budget_usd)
 
     # These jobs include untrusted transcript/model text. Run from the job
     # directory, with only scoped file reads and the existing selection CLI.
@@ -365,7 +367,7 @@ def select_with_agent(
     def admit_launch() -> Iterator[float | None]:
         state = load_state(job_dir)
         with paid.admission(state, "启动选片 Agent"):
-            allowance = _workbench_agent_budget(state, max_budget_usd, spent)
+            allowance = _workbench_agent_budget(state, maximum, spent)
             if allowance is not None:
                 command.extend(["--max-budget-usd", f"{allowance:.4f}"])
             yield allowance
@@ -399,7 +401,9 @@ def select_with_agent(
     recompute_budget(state)
     save_state(job_dir, state)
     if error is not None:
-        raise ClipkitError("Agent 没有完成选片，请查看本机任务日志")
+        if attempt["timed_out"]:
+            _workbench_agent_budget(state, maximum, state["steps"]["agent"]["cost_usd"])
+        raise ProviderError("Agent 没有完成选片，请查看本机任务日志", temporary=attempt["timed_out"])
 
 
 def _live_batch_selection_error(job_dir: Path, step: dict) -> str | None:
@@ -448,9 +452,7 @@ def _build_workbench_prompt(batch: bool) -> str:
 def _workbench_agent_budget(state: dict, maximum: float | None, agent_spent: float) -> float | None:
     allowance = _agent_budget(state, maximum)
     budget = state["budget"]
-    if budget.get("limit_usd") and not (
-        budget.get("over_80_approved") or os.environ.get("CLIPKIT_ALLOW_OVER_80") == "1"
-    ):
+    if budget.get("limit_usd") and not budget_approved(budget):
         before_approval = round(budget["limit_usd"] * 0.8, 6) - budget["spent_usd"]
         allowance = min(allowance, before_approval) if allowance is not None else before_approval
     if maximum is not None:

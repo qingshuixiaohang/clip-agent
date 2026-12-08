@@ -806,6 +806,56 @@ print(json.dumps({{"result": "recorded", "total_cost_usd": 9.75, "usage": usage}
         assert request(port, "HEAD", clip["download_url"])[0] == 200
 
 
+def test_resumed_configured_agent_keeps_its_allocated_cap_and_prior_receipts(tmp_path, monkeypatch, fake_asr, fake_llm):
+    from urllib.error import HTTPError
+
+    from clipkit import bilibili, llm
+    from test_agent import _fake_command
+    from test_workbench import resume
+
+    configure_agent_only_spend(monkeypatch, fake_asr, fake_llm)
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 34), duration=34)
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    opener_for = llm.opener_for
+    translated = []
+
+    class TimeoutSecondTranslation:
+        def open(self, request, *, timeout):
+            task = json.loads(json.loads(request.data)["messages"][-1]["content"])["task"]
+            if task == "translate":
+                translated.append(task)
+                if len(translated) == 2:
+                    raise HTTPError(request.full_url, 504, "scripted timeout", {}, io.BytesIO(b"{}"))
+            return opener_for(request.full_url).open(request, timeout=timeout)
+
+    monkeypatch.setattr(llm, "opener_for", lambda _url: TimeoutSecondTranslation())
+    launches = tmp_path / "resume-agent-allowances"
+    fake_agent = _fake_command(tmp_path, f'''
+import sys
+from pathlib import Path
+with Path({str(launches)!r}).open("a", encoding="utf-8") as log:
+    log.write(sys.argv[sys.argv.index("--max-budget-usd") + 1] + "\\n")
+''' + _BATCH_AGENT)
+    runs = tmp_path / "runs"
+    with cli_running(monkeypatch, "--runs-dir", runs, "--claude-command", fake_agent,
+                     "--agent-max-budget-usd", "0.08") as port:
+        assert start(port, LINK, 2)[0] == 202
+        partial = finished(port)
+        assert partial["can_resume"] and partial["delivered"] == 1
+        assert partial["spent_usd"] == 0.033
+
+    with cli_running(monkeypatch, "--runs-dir", runs, "--claude-command", fake_agent,
+                     "--agent-max-budget-usd", "0.25") as port:
+        assert resume(port, partial["id"])[0] == 202
+        final = finished(port)
+        assert final["id"] == partial["id"] and final["status"] == "completed"
+        assert final["delivered"] == 2 and final["spent_usd"] == 0.055
+    assert [float(value) for value in launches.read_text().splitlines()] == pytest.approx(
+        [0.08, 0.069, 0.058, 0.047, 0.036], abs=0.0001,
+    )
+    assert len(fake_asr.calls) == 1 and transport.play_requests == [611]
+
+
 def test_cli_fixture_mode_works_without_configured_services(tmp_path, dash_streams, monkeypatch):
     from clipkit import bilibili
 

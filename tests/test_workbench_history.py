@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from test_workbench import current, ffmpeg_available, finished, request, running, start
+from test_workbench import current, ffmpeg_available, finished, request, resume, running, start
 
 
 def recent(port):
@@ -141,6 +141,7 @@ def test_stopping_the_app_preserves_delivery_but_does_not_resume_processing(tmp_
         assert stopped["id"] == run_id and stopped["source_id"] == before["source_id"]
         assert stopped["status"] == "incomplete" and stopped["delivered"] == 0
         assert "中断" in stopped["message"] and "未自动继续" in stopped["message"]
+        assert not stopped["can_resume"] and resume(port, stopped["id"])[0] == 409
         assert {row["id"]: row["status"] for row in stopped["stages"]} == {
             **stages, "transcribe": "interrupted",
         }

@@ -5,14 +5,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
-from .errors import ClipkitError
-from .net import opener_for
+from .errors import ProviderError
+from .net import opener_for, temporary_service_failure
 from .paid_requests import PaidRequests
 
 
-class LlmError(ClipkitError):
-    def __init__(self, message: str, *, usage: dict | None = None):
-        super().__init__(message)
+class LlmError(ProviderError):
+    def __init__(self, message: str, *, usage: dict | None = None, temporary: bool = False):
+        super().__init__(message, temporary=temporary)
         self.usage = usage or {}
 
 
@@ -77,9 +77,10 @@ class ChatProvider:
             raise LlmError(
                 f"聊天模型接口返回 {exc.code}：{detail or exc.reason}",
                 usage=error_payload.get("usage") if isinstance(error_payload, dict) else None,
+                temporary=temporary_service_failure(exc),
             ) from exc
-        except urllib.error.URLError as exc:
-            raise LlmError(f"连接聊天模型接口失败：{exc.reason}") from exc
+        except (TimeoutError, urllib.error.URLError) as exc:
+            raise LlmError(f"连接聊天模型接口失败：{exc}", temporary=temporary_service_failure(exc)) from exc
 
         try:
             payload = json.loads(raw)
@@ -123,6 +124,8 @@ def billed_chat(
         except LlmError as exc:
             bill(exc.usage)
             raise
+        except TimeoutError as exc:
+            raise LlmError("聊天模型接口超时", temporary=True) from exc
         bill(usage)
         return raw, usage
 

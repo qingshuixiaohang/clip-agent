@@ -21,7 +21,7 @@ _PAGES = {
     "/workbench-history.js": ("workbench-history.js", "text/javascript; charset=utf-8"),
 }
 _RUN_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})")
-_STOP_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})/stop")
+_ACTION_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})/(stop|resume)")
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
 _SOURCE_ROUTE = re.compile(r"/media/([0-9a-f]{32})/source/([0-9a-f]{32})\.mp4")
 _EDIT_ROUTE = re.compile(r"/api/(source|trim)/([0-9a-f]{32})")
@@ -118,8 +118,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if not self._allow():
             return
-        stop = _STOP_ROUTE.fullmatch(self.path)
-        fields = set() if stop else _POST_FIELDS.get(self.path)
+        action = _ACTION_ROUTE.fullmatch(self.path)
+        fields = set() if action else _POST_FIELDS.get(self.path)
         if fields is None:
             self._send_json(404, {"error": "找不到此剪辑台资源。"})
             return
@@ -136,12 +136,13 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict) or set(payload) != fields:
                 raise ValueError
         except (ValueError, RecursionError):
-            self._send_json(400, {"error": "停止请求须为空对象。" if stop else "请求字段不正确。"})
+            self._send_json(400, {"error": "请求须为空对象。" if action else "请求字段不正确。"})
             return
         workbench = self.server.workbench
         try:
-            if stop:
-                result = {"run": workbench.stop(stop[1])}
+            if action:
+                run_id, operation = action.groups()
+                result = {"run": workbench.stop(run_id) if operation == "stop" else workbench.resume(run_id)}
             elif self.path == "/api/run":
                 result = {"run": workbench.start(payload["link"], payload["count"])}
             elif self.path == "/api/source":

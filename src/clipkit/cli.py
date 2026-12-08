@@ -502,6 +502,7 @@ def _live_workbench(args):
         asr_workers=args.asr_workers, language=args.language,
         asr_price_per_hour_usd=asr_price,
         llm_price_per_1m_input_usd=llm_in, llm_price_per_1m_output_usd=llm_out,
+        agent_max_budget_usd=args.agent_max_budget_usd,
         select_paid=partial(
             select_with_agent, claude_command=args.claude_command, model=args.model,
             price_in=agent_in, price_out=agent_out, timeout=args.timeout,

@@ -7,6 +7,7 @@ const link = $("link");
 const count = $("count");
 const start = $("start");
 const stopRun = $("stop-run");
+const resumeRun = $("resume-run");
 const dollars = new Intl.NumberFormat("en-US", {
   style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
 });
@@ -37,6 +38,7 @@ let fixtureLink = null;
 let connectionReady = false;
 let submitting = false;
 let current;
+let displayedRun;
 let clipId = null;
 const clipRows = new Map();
 const trimEditor = new TrimEditor({submitRecording, aiPlayer: player, aiResults: $("result")});
@@ -135,6 +137,17 @@ function syncForm() {
   start.disabled = locked || !connectionReady || !pageChosen;
   start.textContent = active ? "正在处理" : "一键剪";
   trimEditor.sync(current, connectionReady && !submitting, pageChosen);
+  syncResume();
+}
+
+function syncResume() {
+  resumeRun.hidden = displayedRun?.can_resume !== true;
+  resumeRun.disabled = resumeRun.hidden || !connectionReady || submitting || isActive(current);
+}
+
+function showResumeError(message) {
+  $("resume-error").hidden = !message;
+  $("resume-error").textContent = message || "";
 }
 
 function showError(message) {
@@ -185,6 +198,9 @@ function statusLabel(run) {
 }
 
 function renderResults(run, historical = false) {
+  if (run?.id !== displayedRun?.id || run?.status !== displayedRun?.status) showResumeError(null);
+  displayedRun = run;
+  syncResume();
   const clips = run?.clips ?? [];
   const stage = run?.stages.find((item) => item.status === "running");
   $("results-heading").textContent = historical ? "历史成片" : "成片";
@@ -299,6 +315,24 @@ stopRun.addEventListener("click", async () => {
     }
   } catch {
     showError("未收到停止结果，正在刷新本机任务状态。");
+  } finally {
+    submitting = false;
+    syncForm();
+  }
+});
+resumeRun.addEventListener("click", async () => {
+  if (resumeRun.disabled) return;
+  const id = displayedRun.id;
+  requestVersion += 1;
+  submitting = true;
+  showResumeError(null);
+  syncForm();
+  try {
+    const {run} = await workbenchRequest(`/api/runs/${id}/resume`, {});
+    render(run);
+    runHistory.followLatest();
+  } catch (error) {
+    showResumeError(error.message);
   } finally {
     submitting = false;
     syncForm();

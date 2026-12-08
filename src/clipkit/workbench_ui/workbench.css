@@ -86,6 +86,7 @@ button:disabled { opacity: .58; cursor: default; }
 .link-button { font-size: .78rem; }
 .primary { flex: 1; font-weight: 760; background: var(--accent); color: #182211; border-color: transparent; }
 .primary:hover:not(:disabled) { background: #cfffb0; }
+.resume-run { margin-block: .5rem; }
 .stop-run { color: var(--danger); }
 .stop-run:hover:not(:disabled) { border-color: var(--danger); }
 .run-spend { color: var(--text); font-variant-numeric: tabular-nums; }

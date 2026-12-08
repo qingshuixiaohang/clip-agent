@@ -1,5 +1,15 @@
 import urllib.parse
 import urllib.request
+from urllib.error import HTTPError, URLError
+
+
+def temporary_service_failure(error: OSError) -> bool:
+    # Deliberately exclude auth, quota, malformed responses, and arbitrary I/O errors.
+    if isinstance(error, HTTPError):
+        return error.code in {408, 502, 503, 504}
+    if isinstance(error, URLError):
+        error = error.reason
+    return isinstance(error, TimeoutError)
 
 
 def opener_for(url: str):

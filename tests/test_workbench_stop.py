@@ -10,7 +10,7 @@ import pytest
 from clipkit.selection import select_moment
 from clipkit.workbench import Workbench
 from clipkit.workbench_fixtures import FIXTURE_LINK, fixture_workbench
-from test_workbench import current, ffmpeg_available, finished, request, running, start
+from test_workbench import current, ffmpeg_available, finished, request, resume, running, start
 from test_workbench_batch import RankedChat, Recording, Transcript
 
 
@@ -90,6 +90,7 @@ def test_manual_stop_drains_only_already_started_work_and_preserves_three_of_fiv
             release.set()
         final = finished(port)
         assert final["status"] == "incomplete" and final["reason_code"] == "manual_stop"
+        assert not final["can_resume"] and resume(port, final["id"])[0] == 409
         assert final["spent_usd"] == 1.2  # Only the four submitted translations plus shared prep/glossary.
         assert "手动停止" in final["message"] and "仍可能计费" in final["message"]
         assert final["clips"] == before["clips"]
@@ -190,6 +191,7 @@ def test_budget_counts_current_usage_and_blocks_fourth_selection_at_three_of_fiv
             release.set()
         final = finished(port)
         assert final["status"] == "incomplete" and final["reason_code"] == reason, final
+        assert not final["can_resume"] and resume(port, final["id"])[0] == 409
         assert final["spent_usd"] == total
         assert "预算" in final["message"] and f"${total:.2f}" in final["message"]
         assert submitted == ["coarse", "glossary", "translate", "translate", "translate"]
@@ -280,7 +282,7 @@ def test_budget_denies_queued_paid_work_before_provider_submission(
 
 @pytest.mark.parametrize("reject,reason,spent", [
     (False, "budget_approval", 2.4),
-    (True, "processing_error", 0.125),
+    (True, "temporary_provider_failure", 0.125),
 ])
 def test_workbench_books_returned_glossary_usage_without_submitting_translation(
     tmp_path, ffmpeg_available, monkeypatch, reject, reason, spent,

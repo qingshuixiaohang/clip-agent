@@ -9,7 +9,7 @@ from clipkit.jobio import read_json
 from clipkit.selection import CANDIDATES_PATH, reject_moment, select_moment
 from clipkit.workbench import Workbench
 from clipkit.workbench_fixtures import FIXTURE_LINK, FixtureSource, fixture_workbench
-from test_workbench import current, finished, request, running, start
+from test_workbench import current, finished, request, resume, running, start
 
 pytestmark = pytest.mark.skipif(
     not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="需要 FFmpeg 和 FFprobe",
@@ -199,6 +199,8 @@ def test_shortage_preserves_three_of_five_with_a_reason(tmp_path):
         assert run["status"] == "incomplete", run
         assert run["count"] == 5 and run["delivered"] == len(run["clips"]) == 3
         assert "没有更多" in run["message"] and "整场不剪" not in run["message"]
+        assert not run["can_resume"] and resume(port, run["id"])[0] == 409
+        assert current(port) == run
         for clip in run["clips"]:
             assert request(port, "GET", clip["download_url"])[0] == 200
 

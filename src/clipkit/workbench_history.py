@@ -21,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class _Entry:
     created_at: str
+    activated_at: str
     run: dict
     media: dict[str, Path]  # Registered paths relative to this run only.
 
@@ -47,17 +48,19 @@ class RunHistory:
                 _LOGGER.warning("忽略无效的剪辑台历史记录 %s", journal.parent.name, exc_info=True)
         self._entries = {
             entry.run["id"]: entry
-            for entry in sorted(entries, key=lambda entry: (entry.created_at, entry.run["id"]))
+            for entry in sorted(entries, key=lambda entry: (entry.activated_at, entry.run["id"]))
         }
 
-    def record(self, run: dict, *, delivery: tuple[str, Path] | None = None) -> None:
+    def record(self, run: dict, *, delivery: tuple[str, Path] | None = None, activate: bool = False) -> None:
         run_id = run["id"]
         directory = self._runs_dir / run_id
         previous = self._entries.get(run_id)
         if previous is None:
             # Exclusive creation: an existing run directory is never reused.
             directory.mkdir(parents=True)
-        created_at = previous.created_at if previous else datetime.now(timezone.utc).isoformat()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        created_at = previous.created_at if previous else timestamp
+        activated_at = timestamp if activate or previous is None else previous.activated_at
         media = previous.media.copy() if previous else {}
         if delivery:
             clip_id, path = delivery
@@ -66,6 +69,7 @@ class RunHistory:
             write_json(directory / "history.json", {
                 "schema_version": _SCHEMA_VERSION,
                 "created_at": created_at,
+                "activated_at": activated_at,
                 "run": run,
                 "media": {clip_id: path.as_posix() for clip_id, path in media.items()},
             })
@@ -74,7 +78,9 @@ class RunHistory:
                 raise
             # When storage fails mid-run, still show the failure to the live page.
             _LOGGER.exception("未能保存未完成任务 %s 的记录", run_id)
-        self._entries[run_id] = _Entry(created_at, run, media)
+        if activate:
+            self._entries.pop(run_id, None)
+        self._entries[run_id] = _Entry(created_at, activated_at, run, media)
 
     def get(self, run_id: str) -> dict | None:
         entry = self._entries.get(run_id)
@@ -113,7 +119,9 @@ def _load(journal: Path) -> _Entry:
     if any(key not in run for key in (*_SUMMARY_KEYS, "source_id", "stages", "message")):
         raise ValueError("任务记录不完整")
     created_at = data["created_at"]
+    activated_at = data.get("activated_at", created_at)
     datetime.fromisoformat(created_at)
+    datetime.fromisoformat(activated_at)
     if run.get("source_preview_url") is not None:
         source_id = run["source_id"]
         if not _ID.fullmatch(source_id) or run["source_preview_url"] != source_url(run_id, source_id):
@@ -138,4 +146,4 @@ def _load(journal: Path) -> _Entry:
         for stage in run["stages"]:
             if stage["status"] == "running":
                 stage["status"] = "interrupted"
-    return _Entry(created_at, run, media)
+    return _Entry(created_at, activated_at, run, media)

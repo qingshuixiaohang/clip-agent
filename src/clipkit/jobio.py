@@ -63,14 +63,18 @@ def budget_remaining(state: dict) -> float | None:
     return float(limit) - float(budget.get("spent_usd") or 0.0)
 
 
+def budget_approved(budget: dict) -> bool:
+    # Workbench records the effective authorization at task creation. A later
+    # process's environment must not grant (or revoke) that task's authorization.
+    return bool(budget.get("over_80_approved", os.environ.get("CLIPKIT_ALLOW_OVER_80") == "1"))
+
+
 def budget_gate(state: dict, spent_usd: float, note: str = "下一步") -> None:
     budget = state.get("budget") or {}
     limit = float(budget.get("limit_usd") or 0.0)
     if limit <= 0:
         return
-    approved = bool(budget.get("over_80_approved")) or (
-        os.environ.get("CLIPKIT_ALLOW_OVER_80") == "1"
-    )
+    approved = budget_approved(budget)
     if spent_usd >= limit:
         raise BudgetExceeded(
             f"预算 ${limit:.2f} 已用完（已花 ${spent_usd:.2f}），停止{note}"

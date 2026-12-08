@@ -11,6 +11,7 @@ from .produce import produce_job
 from .selection import CANDIDATES_PATH, SELECTION_PATH
 
 SELECTION_REQUEST_PATH = "artifacts/workbench-selection-request.json"
+SELECTIONS_DIR = "artifacts/workbench-selections"
 _CHECK_LABELS = {
     "output_exists": "成片文件缺失",
     "video_readable": "无法读取成片",
@@ -47,10 +48,11 @@ def produce_batch(
     on_selection: Callable[[dict], str],
     on_delivery: Callable[[str, dict], None],
     paid: PaidRequests,
+    previous_deliveries: tuple[dict, ...] = (),
 ) -> None:
     source_fingerprint = load_job(job_dir)["input_fingerprint"]
     candidates = {row["id"]: row for row in read_json(job_dir / CANDIDATES_PATH)["candidates"]}
-    delivered: list[dict] = []
+    delivered = list(previous_deliveries)
     while len(delivered) < count:
         on_stage("select")
         selected = _select_next(job_dir, count, delivered, source_fingerprint, candidates, select, paid)
@@ -64,6 +66,7 @@ def produce_batch(
             price_per_1m_input_usd=price_per_1m_input_usd,
             price_per_1m_output_usd=price_per_1m_output_usd,
             paid=paid,
+            output_path=job_dir / SELECTIONS_DIR / selection_id / "clip.mp4",
         )
         if not result["check"]["ok"]:
             reasons = "、".join(
@@ -127,6 +130,10 @@ def _read_selection(job_dir: Path, source_fingerprint: str, candidates: dict[str
         selected = read_json(path)
     except (OSError, ValueError) as exc:
         raise BatchIncomplete("选片记录无法读取。") from exc
+    return validate_selection(selected, source_fingerprint, candidates, steps["probe"]["summary"]["duration_seconds"])
+
+
+def validate_selection(selected: dict, source_fingerprint: str, candidates: dict[str, dict], duration: float) -> dict:
     if not isinstance(selected, dict) or selected.get("video_fingerprint") != source_fingerprint:
         raise BatchIncomplete("选片记录不属于当前录播。")
     evidence = selected.get("evidence")
@@ -138,7 +145,6 @@ def _read_selection(job_dir: Path, source_fingerprint: str, candidates: dict[str
         return selected
 
     start, end = selected.get("start"), selected.get("end")
-    duration = steps["probe"]["summary"]["duration_seconds"]
     if (
         not _nonblank(selected.get("title")) or type(start) not in (int, float)
         or type(end) not in (int, float) or not 0 <= start < end <= duration

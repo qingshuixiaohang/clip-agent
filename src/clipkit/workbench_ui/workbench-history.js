@@ -87,7 +87,8 @@ function createRunHistory(onView, statusLabels) {
     update(runs, liveId) {
       recent = runs;
       latestId = liveId;
-      redraw();
+      if (viewing && viewing.id === latestId) followLatest();
+      else redraw();
     },
   };
 }

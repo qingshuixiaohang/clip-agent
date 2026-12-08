@@ -12,9 +12,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Protocol
 
-from .errors import ClipkitError
+from .errors import ClipkitError, ProviderError
 from .media import ffmpeg_path
-from .net import opener_for
+from .net import opener_for, temporary_service_failure
 from .jobio import (
     budget_gate,
     ensure_budget,
@@ -38,9 +38,9 @@ CACHE_VERSION = 2
 DEFAULT_ASR_WORKERS = 4
 
 
-class AsrError(ClipkitError):
-    def __init__(self, message: str, *, duration: float | None = None):
-        super().__init__(message)
+class AsrError(ProviderError):
+    def __init__(self, message: str, *, duration: float | None = None, temporary: bool = False):
+        super().__init__(message, temporary=temporary)
         self.duration = duration
 
 
@@ -96,9 +96,10 @@ class HttpAsrProvider:
             detail = exc.read().decode("utf-8", "replace").strip()
             raise AsrError(
                 f"ASR 接口返回 {exc.code}：{detail or exc.reason}", duration=_error_duration(detail),
+                temporary=temporary_service_failure(exc),
             ) from exc
-        except urllib.error.URLError as exc:
-            raise AsrError(f"连接 ASR 接口失败：{exc.reason}") from exc
+        except (TimeoutError, urllib.error.URLError) as exc:
+            raise AsrError(f"连接 ASR 接口失败：{exc}", temporary=temporary_service_failure(exc)) from exc
 
         try:
             payload = json.loads(raw)
@@ -188,9 +189,10 @@ class BailianAsrProvider:
                 }
             raise AsrError(
                 f"ASR 接口返回 {exc.code}：{detail or exc.reason}", duration=_error_duration(detail),
+                temporary=temporary_service_failure(exc),
             ) from exc
-        except urllib.error.URLError as exc:
-            raise AsrError(f"连接 ASR 接口失败：{exc.reason}") from exc
+        except (TimeoutError, urllib.error.URLError) as exc:
+            raise AsrError(f"连接 ASR 接口失败：{exc}", temporary=temporary_service_failure(exc)) from exc
 
         if content_type == "text/event-stream":
             output, usage = _parse_bailian_sse(raw)
@@ -620,6 +622,8 @@ def _run_transcription(
                 if exc.duration is not None:
                     bill(exc.duration)
                 raise
+            except TimeoutError as exc:
+                raise AsrError("ASR 接口超时", temporary=True) from exc
             duration = _reported_duration(raw)
             bill(estimated_duration if duration is None else duration)
             return raw

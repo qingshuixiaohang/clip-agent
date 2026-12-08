@@ -27,6 +27,11 @@ def start(port, link, count=1):
     )
 
 
+def resume(port, run_id, *, body="{}", headers=None):
+    return request(port, "POST", f"/api/runs/{run_id}/resume", body=body,
+                   headers={"Content-Type": "application/json", **(headers or {})})
+
+
 @contextmanager
 def running(workbench):
     from clipkit.workbench_http import create_server

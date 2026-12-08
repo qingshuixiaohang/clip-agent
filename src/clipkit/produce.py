@@ -47,6 +47,7 @@ def produce_job(
     black_ratio_limit: float = 0.7,
     on_stage: Callable[[str], None] | None = None,
     paid: PaidRequests | None = None,
+    output_path: Path | None = None,
 ) -> dict:
     if on_stage:
         on_stage("translate")
@@ -99,6 +100,7 @@ def produce_job(
         rendered = render_clip(
             job_dir,
             subtitles_path=subtitles["manifest"],
+            output_path=output_path,
             crf=crf,
             preset=preset,
         )
