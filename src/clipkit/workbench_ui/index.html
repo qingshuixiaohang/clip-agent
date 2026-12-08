@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>剪辑台 · Clip Agent</title>
   <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/workbench-history.css">
+  <script src="/workbench-history.js" defer></script>
   <script src="/workbench.js" defer></script>
 </head>
 <body>
@@ -65,8 +67,18 @@
         <div><p class="kicker">OUTPUT</p><h2 id="results-heading">成片</h2></div>
         <span id="delivery-count" class="counter" aria-label="交付条数">0 / 3</span>
       </header>
+      <p id="result-context" class="panel-foot history-context" hidden></p>
       <p id="result-message" class="panel-foot" role="status">暂无成片。</p>
       <ul id="result" class="clip-list" aria-label="已交付成片" hidden></ul>
+      <section class="recent-runs" aria-labelledby="recent-heading">
+        <div class="history-heading">
+          <h3 id="recent-heading">最近任务</h3>
+          <button id="show-latest" class="link-button" type="button" hidden>返回当前任务</button>
+        </div>
+        <p id="history-empty" class="panel-foot">正在读取最近任务…</p>
+        <p id="history-error" class="error" role="alert" hidden></p>
+        <ul id="history-list" class="history-list" aria-label="最近任务"></ul>
+      </section>
     </section>
 
     <section class="panel editor-space" aria-labelledby="editor-heading">

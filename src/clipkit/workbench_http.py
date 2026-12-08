@@ -6,14 +6,17 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .workbench import BusyRun, InvalidRun, Workbench
+from .workbench import BusyRun, InvalidRun, RunStorageError, Workbench
 
 _ASSETS = Path(__file__).with_name("workbench_ui")
 _PAGES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/workbench-history.css": ("workbench-history.css", "text/css; charset=utf-8"),
+    "/workbench-history.js": ("workbench-history.js", "text/javascript; charset=utf-8"),
 }
+_RUN_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})")
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
 _MAX_BODY_BYTES = 4096
 _CSP = (
@@ -45,10 +48,15 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._allow():
             return
         if self.path == "/api/run":
-            self._send_json(200, {
-                "run": self.server.workbench.current(),
-                "fixture_link": self.server.workbench.fixture_link,
-            })
+            self._send_json(200, self.server.workbench.overview())
+            return
+        match = _RUN_ROUTE.fullmatch(self.path)
+        if match:
+            run = self.server.workbench.get_run(match[1])
+            if run is None:
+                self._send_json(404, {"error": "找不到此任务。"})
+            else:
+                self._send_json(200, {"run": run})
             return
         if self.path in _PAGES:
             filename, content_type = _PAGES[self.path]
@@ -103,6 +111,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
         except BusyRun as exc:
             self._send_json(409, {"error": str(exc)})
+        except RunStorageError as exc:
+            self._send_json(503, {"error": str(exc)})
         else:
             self._send_json(202, {"run": run})
 

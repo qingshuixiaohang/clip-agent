@@ -12,7 +12,9 @@ const labels = {
   coarse: "粗筛", select: "Agent 选片", translate: "翻译", subtitles: "生成字幕",
   render: "FFmpeg 渲染", check: "成片自检",
 };
-const stageStatus = { pending: "待处理", running: "处理中", done: "已完成", failed: "失败" };
+const stageStatus = {
+  pending: "待处理", running: "处理中", done: "已完成", failed: "失败", interrupted: "已中断",
+};
 const runStatus = {
   queued: "已提交", running: "处理中", completed: "已完成", incomplete: "未完成",
 };
@@ -31,6 +33,7 @@ let submitting = false;
 let current;
 let clipId = null;
 const clipRows = new Map();
+const runHistory = createRunHistory((run) => renderResults(run ?? current, Boolean(run)), runStatus);
 
 function previewClip(clip) {
   if (clip && clip.id !== clipId) {
@@ -107,26 +110,36 @@ function render(run) {
     count.value = run.count;
   }
   current = run;
-  const clips = run?.clips ?? [];
   const stage = run?.stages.find((item) => item.status === "running");
-  const stateLabel = run?.status === "incomplete"
-    ? `未完成 · ${run.delivered}/${run.count}`
-    : runStatus[run?.status];
-  $("run-status").textContent = stage ? labels[stage.id] : (stateLabel || "就绪");
+  $("run-status").textContent = stage ? labels[stage.id] : (statusLabel(run) || "就绪");
   $("run-status").dataset.status = run?.status || "idle";
-  $("delivery-count").textContent = `${run?.delivered ?? 0} / ${run?.count ?? count.defaultValue}`;
   const byId = new Map(run?.stages.map(({id, status}) => [id, status]));
   for (const [id, {row, status}] of stageItems) {
     row.dataset.status = byId.get(id) || "pending";
     status.textContent = stageStatus[row.dataset.status];
   }
+  if (!runHistory.viewing) renderResults(run);
+  syncForm();
+}
 
-  $("preview-hint").textContent = stage ? labels[stage.id] : (stateLabel || "等待成片");
+function statusLabel(run) {
+  return run?.status === "incomplete"
+    ? `未完成 · ${run.delivered}/${run.count}`
+    : runStatus[run?.status];
+}
+
+function renderResults(run, historical = false) {
+  const clips = run?.clips ?? [];
+  const stage = run?.stages.find((item) => item.status === "running");
+  $("results-heading").textContent = historical ? "历史成片" : "成片";
+  $("result-context").hidden = !historical;
+  $("result-context").textContent = historical ? `任务 ${run.id.slice(0, 8)} · ${statusLabel(run)}` : "";
+  $("delivery-count").textContent = `${run?.delivered ?? 0} / ${run?.count ?? count.defaultValue}`;
+  $("preview-hint").textContent = stage ? labels[stage.id] : (statusLabel(run) || "等待成片");
   $("result-message").hidden = !run?.message && clips.length > 0;
   $("result-message").textContent = run?.message || (run ? "通过自检后显示成片。" : "暂无成片。");
   $("result-message").classList.toggle("error", run?.status === "incomplete");
   renderClips(clips);
-  syncForm();
 }
 
 let requestVersion = 0;
@@ -141,6 +154,7 @@ async function refresh() {
     if (!connectionReady) showError(null);
     fixtureLink = data.fixture_link;
     connectionReady = true;
+    runHistory.update(data.recent_runs, data.run?.id ?? null);
     render(data.run);
   } catch {
     if (version !== requestVersion || submitting) return;
@@ -167,8 +181,12 @@ form.addEventListener("submit", async (event) => {
   try {
     const response = await fetch("/api/run", {method: "POST", headers: {"Content-Type": "application/json"}, body});
     const data = await response.json();
-    if (response.ok) render(data.run);
-    else showError(data.error);
+    if (response.ok) {
+      render(data.run);
+      runHistory.followLatest();
+    } else {
+      showError(data.error);
+    }
   } catch {
     showError("未收到提交结果，正在刷新本机任务状态。");
   } finally {

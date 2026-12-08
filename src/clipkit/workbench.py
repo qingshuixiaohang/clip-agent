@@ -4,7 +4,7 @@ import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -16,12 +16,12 @@ from .jobio import load_job, read_json, write_json
 from .llm import JsonChatProvider
 from .prepare import prepare_job
 from .workbench_batch import BatchIncomplete, produce_batch
+from .workbench_history import ACTIVE, RunHistory, clip_urls
 
 STAGES = (
     "source", "probe", "audio", "transcribe", "coarse", "select",
     "translate", "subtitles", "render", "check",
 )
-ACTIVE = {"queued", "running"}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -50,6 +50,10 @@ class BusyRun(ValueError):
     pass
 
 
+class RunStorageError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class _Selection:
     id: str
@@ -65,15 +69,13 @@ class _Clip:
     duration: float
 
     def payload(self, run_id: str) -> dict:
-        url = f"/media/{run_id}/{self.id}.mp4"
         return {
             "id": self.id,
             "selection_id": self.selection.id,
             "title": self.selection.title,
             "duration_seconds": self.duration,
             "source_range": {"start": self.selection.start, "end": self.selection.end},
-            "preview_url": url,
-            "download_url": f"{url}/download",
+            **clip_urls(run_id, self.id),
         }
 
 
@@ -139,7 +141,7 @@ class Workbench:
         self._lock = threading.Lock()
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipkit-workbench")
         self._current: _Run | None = None
-        self._media: dict[tuple[str, str], Path] = {}
+        self._history = RunHistory(self.runs_dir)
 
     def __enter__(self):
         return self
@@ -149,7 +151,19 @@ class Workbench:
 
     def current(self) -> dict | None:
         with self._lock:
-            return self._current.snapshot() if self._current else None
+            return self._history.latest()
+
+    def overview(self) -> dict:
+        with self._lock:
+            return {
+                "run": self._history.latest(),
+                "fixture_link": self.fixture_link,
+                "recent_runs": self._history.recent(),
+            }
+
+    def get_run(self, run_id: str) -> dict | None:
+        with self._lock:
+            return self._history.get(run_id)
 
     def start(self, link: object, count: object) -> dict:
         if type(count) is not int or not 1 <= count <= 10:
@@ -161,13 +175,18 @@ class Workbench:
             if self._current and self._current.status in ACTIVE:
                 raise BusyRun("已有一键剪正在处理，请等待本次任务结束。")
             run = _Run(uuid4().hex, source, count)
-            self._worker.submit(self._process, run)
+            try:
+                self._history.record(run.snapshot())
+            except OSError as exc:
+                LOGGER.exception("无法创建剪辑台任务记录")
+                raise RunStorageError("无法保存任务记录；一键剪未启动。") from exc
             self._current = run
+            self._worker.submit(self._process, run)
             return run.snapshot()
 
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
         with self._lock:
-            path = self._media.get((run_id, clip_id))
+            path = self._history.media_path(run_id, clip_id)
         if path is None:
             return None
         try:
@@ -182,11 +201,11 @@ class Workbench:
                 if stage == "select" and stage in run.started:
                     del run.started[run.started.index(stage):]
                 run.started.append(stage)
+                self._history.record(run.snapshot())
 
         try:
             enter_stage("source")
             run_dir = self.runs_dir / run.id
-            run_dir.mkdir(parents=True)
             source_path = run_dir / "source.mp4"
             self._source.acquire(run.source, source_path)
             _managed_file(source_path, run_dir)
@@ -257,8 +276,12 @@ class Workbench:
                 manifest.setdefault("clip", entry)
                 write_json(journal, manifest)
                 with self._lock:
-                    self._media[run.id, clip.id] = path
-                    run.clips.append(clip)
+                    clips = [*run.clips, clip]
+                    status = "completed" if len(clips) == run.count else "running"
+                    published = replace(run, clips=clips, status=status)
+                    self._history.record(published.snapshot(), delivery=(clip.id, path))
+                    run.clips = clips
+                    run.status = status
 
             produce_batch(
                 job_dir, run.count, select=self._select, llm=self._llm,
@@ -266,8 +289,6 @@ class Workbench:
                 price_per_1m_output_usd=self._llm_price_out,
                 on_stage=enter_stage, on_selection=record_selection, on_delivery=record_delivery,
             )
-            with self._lock:
-                run.status = "completed"
         except BatchIncomplete as exc:
             self._fail(run, str(exc), stage_failed=exc.stage_failed)
         except BudgetExceeded as exc:
@@ -282,6 +303,7 @@ class Workbench:
             run.message = message
             if stage_failed and run.started:
                 run.failed_stage = run.started[-1]
+            self._history.record(run.snapshot())
 
 
 def _managed_file(path: Path, directory: Path) -> Path:

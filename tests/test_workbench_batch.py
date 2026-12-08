@@ -202,6 +202,11 @@ def test_shortage_preserves_three_of_five_with_a_reason(tmp_path):
         for clip in run["clips"]:
             assert request(port, "GET", clip["download_url"])[0] == 200
 
+    with running(fixture_workbench(tmp_path / "runs")) as reopened:
+        assert current(reopened) == run
+        for clip in run["clips"]:
+            assert request(reopened, "HEAD", clip["preview_url"])[0] == 200
+
 
 def test_a_failed_self_check_does_not_count_or_remove_an_earlier_delivery(tmp_path):
     scenes = [(1, 13, "鏡"), (19, 31, "仮面")]
