@@ -41,6 +41,7 @@ def translate_range(
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
     known_source_cues: dict[tuple[float, float, str], str] | None = None,
+    transcript: dict | None = None,
     paid: PaidRequests | None = None,
 ) -> dict:
     if start < 0:
@@ -52,10 +53,11 @@ def translate_range(
 
     job = load_job(job_dir)
     state = load_state(job_dir)
-    transcript_path = job_dir / TRANSCRIPT_PATH
-    if not transcript_path.is_file():
-        raise ClipkitError("还没有转写结果，请先运行 clipkit transcribe")
-    transcript = read_json(transcript_path)
+    if transcript is None:
+        transcript_path = job_dir / TRANSCRIPT_PATH
+        if not transcript_path.is_file():
+            raise ClipkitError("还没有转写结果，请先运行 clipkit transcribe")
+        transcript = read_json(transcript_path)
     segments = transcript.get("segments") or []
 
     duration = float(transcript.get("duration_seconds") or 0.0)

@@ -441,14 +441,22 @@ def transcribe_job(
     language: str = "ja",
     price_per_hour_usd: float = 0.0,
     workers: int = DEFAULT_ASR_WORKERS,
+    artifact_dir: Path | None = None,
+    cache_only: bool = False,
     paid: PaidRequests | None = None,
-) -> dict:
+) -> dict | None:
+    """Transcribe prepared audio, optionally scoped to a cut on the same job budget."""
     if workers < 1 or workers > 16:
         raise ClipkitError("并行转写数必须在 1 到 16 之间")
     job = load_job(job_dir)
     state = load_state(job_dir)
-    manifest_path = job_dir / AUDIO_MANIFEST_PATH
+    data_dir = artifact_dir or job_dir
+    artifact = (data_dir / TRANSCRIPT_PATH).relative_to(job_dir).as_posix()
+    step_name = "transcribe" if artifact_dir is None else f"transcribe:{data_dir.relative_to(job_dir).as_posix()}"
+    manifest_path = data_dir / AUDIO_MANIFEST_PATH
     if not manifest_path.is_file():
+        if cache_only:
+            return None
         raise ClipkitError("还没有音频切片，请先运行 clipkit audio")
 
     manifest_bytes = manifest_path.read_bytes()
@@ -462,14 +470,16 @@ def transcribe_job(
             "price_per_hour_usd": price_per_hour_usd,
         }
     )
-    transcript_path = job_dir / TRANSCRIPT_PATH
-    step = state.get("steps", {}).get("transcribe", {})
+    transcript_path = job_dir / artifact
+    step = state.get("steps", {}).get(step_name, {})
     if (
         step.get("status") == "done"
         and step.get("input_fingerprint") == step_fingerprint
         and transcript_path.is_file()
     ):
-        return _result(job_dir, job, read_json(transcript_path), reused=True)
+        return _result(job_dir, job, read_json(transcript_path), reused=True, artifact=artifact)
+    if cache_only:
+        return None
 
     manifest = json.loads(manifest_bytes)
     if not paid:
@@ -484,7 +494,7 @@ def transcribe_job(
         "cost_usd": step.get("cost_usd", 0.0) if paid else 0.0,
         "error": None,
     }
-    state.setdefault("steps", {})["transcribe"] = step
+    state.setdefault("steps", {})[step_name] = step
     save_state(job_dir, state)
 
     started = time.perf_counter()
@@ -496,16 +506,18 @@ def transcribe_job(
             language,
             price_per_hour_usd,
             state,
+            data_dir=data_dir,
+            step_name=step_name,
             workers=workers,
             paid=paid,
         )
         step.update(
             status="done",
-            artifact=TRANSCRIPT_PATH,
+            artifact=artifact,
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
             summary={
-                "transcript": TRANSCRIPT_PATH,
+                "transcript": artifact,
                 "segment_count": len(transcript["segments"]),
                 "chunk_count": len(transcript["chunks"]),
                 "cost_usd": transcript["cost_usd"],
@@ -521,7 +533,7 @@ def transcribe_job(
             error=str(exc),
         )
         if not paid:
-            step["cost_usd"] = _cached_cost(job_dir, manifest, provider, language, price_per_hour_usd)
+            step["cost_usd"] = _cached_cost(data_dir, manifest, provider, language, price_per_hour_usd)
         recompute_budget(state)
         save_state(job_dir, state)
         if isinstance(exc, ClipkitError):
@@ -530,7 +542,7 @@ def transcribe_job(
 
     recompute_budget(state)
     save_state(job_dir, state)
-    return _result(job_dir, job, transcript, reused=False)
+    return _result(job_dir, job, transcript, reused=False, artifact=artifact)
 
 
 def _run_transcription(
@@ -541,16 +553,18 @@ def _run_transcription(
     price_per_hour_usd: float,
     state: dict,
     *,
+    data_dir: Path,
+    step_name: str,
     workers: int = DEFAULT_ASR_WORKERS,
     paid: PaidRequests | None = None,
 ) -> dict:
-    asr_dir = job_dir / ASR_DIR
+    asr_dir = data_dir / ASR_DIR
     asr_dir.mkdir(parents=True, exist_ok=True)
 
     items = []
     for chunk in manifest["chunks"]:
         index = chunk["index"]
-        audio_path = job_dir / chunk["path"]
+        audio_path = data_dir / chunk["path"]
         if not audio_path.is_file():
             raise ClipkitError(f"找不到音频切片：{audio_path}")
 
@@ -594,7 +608,7 @@ def _run_transcription(
                 paid.admit(state, note, estimated_usd=estimated_duration / 3600 * price_per_hour_usd)
 
             def bill(duration: float) -> None:
-                paid.bill(job_dir, state, "transcribe", duration / 3600 * price_per_hour_usd)
+                paid.bill(job_dir, state, step_name, duration / 3600 * price_per_hour_usd)
 
             admit()
             try:
@@ -684,7 +698,7 @@ def _run_transcription(
         "chunks": chunk_records,
         "cost_usd": round(total_cost, 6),
     }
-    write_json(job_dir / TRANSCRIPT_PATH, transcript)
+    write_json(data_dir / TRANSCRIPT_PATH, transcript)
     return transcript
 
 
@@ -830,13 +844,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _result(job_dir: Path, job: dict, transcript: dict, reused: bool) -> dict:
+def _result(job_dir: Path, job: dict, transcript: dict, reused: bool, *, artifact: str) -> dict:
     return {
         "ok": True,
         "job_id": job.get("job_id", job_dir.name),
         "job_dir": str(job_dir),
         "reused": reused,
-        "transcript": TRANSCRIPT_PATH,
+        "transcript": artifact,
         "language": transcript.get("language"),
         "provider": transcript.get("provider"),
         "model": transcript.get("model"),

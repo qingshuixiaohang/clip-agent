@@ -84,11 +84,20 @@ class SourceRange:
         return {"start": self.start, "end": self.end}
 
 
+def _parse_ranges(value: object, duration: float) -> tuple[SourceRange, ...]:
+    if not isinstance(value, list) or not value:
+        raise InvalidTrim("至少保留一个原片区间才能导出。")
+    ranges = tuple(SourceRange.parse(item, duration) for item in value)
+    if any(left.end > right.start for left, right in zip(ranges, ranges[1:])):
+        raise InvalidTrim("保留区间须按原片时间排列，且不能重叠。")
+    return ranges
+
+
 @dataclass
 class _Edit:
     id: str
     original: _Original
-    source_range: SourceRange
+    source_ranges: tuple[SourceRange, ...]
     status: str = "queued"
     duration: float | None = None
     message: str | None = None
@@ -98,7 +107,7 @@ class _Edit:
         return {
             "id": self.id,
             "source_id": self.original.id,
-            "source_range": self.source_range.snapshot(),
+            "source_ranges": [span.snapshot() for span in self.source_ranges],
             "status": self.status,
             "duration_seconds": self.duration,
             "message": self.message,
@@ -183,14 +192,14 @@ class WorkbenchTrim:
                 raise UnknownTrim("原录播已不可用，请重新准备原片。")
             return original.snapshot()
 
-    def export(self, source_id: object, source_range: object) -> dict:
+    def export(self, source_id: object, source_ranges: object) -> dict:
         with self._lock:
             original = self._originals.get(source_id) if isinstance(source_id, str) else None
             if original is None or original.status != "ready" or not self._available(original):
                 raise UnknownTrim("原录播不可用，请重新准备原片。")
-            span = SourceRange.parse(source_range, original.duration)
+            ranges = _parse_ranges(source_ranges, original.duration)
             self._ensure_idle()
-            edit = _Edit(uuid4().hex, original, span)
+            edit = _Edit(uuid4().hex, original, ranges)
             self._edits[edit.id] = edit
             self._active = edit
             self._worker.submit(self._render, edit)
@@ -256,7 +265,6 @@ class WorkbenchTrim:
 
     def _render(self, edit: _Edit) -> None:
         original = edit.original
-        span = edit.source_range
         with self._lock:
             edit.status = "running"
         try:
@@ -265,16 +273,17 @@ class WorkbenchTrim:
                 raise UnknownTrim("原录播已不可用，请重新准备原片。")
             edit_dir = original.directory / "edits" / edit.id
             result = render_trim(
-                job_dir, edit_dir, start=span.start, end=span.end,
+                job_dir, edit_dir,
+                source_ranges=tuple((span.start, span.end) for span in edit.source_ranges),
                 asr=self._asr, llm=self._llm,
                 asr_price=self._asr_price, llm_prices=self._llm_prices,
             )
             path = managed_media_file(Path(result["output_path"]), edit_dir)
             write_json(edit_dir / "edit.json", {
-                "schema_version": 1,
+                "schema_version": 2,
                 "id": edit.id,
                 "source_id": original.id,
-                "source_range": span.snapshot(),
+                "source_ranges": [span.snapshot() for span in edit.source_ranges],
                 "media": path.relative_to(edit_dir).as_posix(),
             })
             with self._lock:

@@ -16,16 +16,22 @@
 .trim-track {
   position: relative; height: 2.8rem; margin-block: .55rem .2rem;
   border-radius: .4rem; background: var(--inset); overflow: hidden;
-  --trim-from: 0%; --trim-to: 100%;
 }
 .trim-rail {
   position: absolute; inset: .65rem .5rem; border: 1px solid var(--line); border-radius: .25rem;
 }
 .trim-retained {
-  position: absolute; inset: 0 calc(100% - var(--trim-to)) 0 var(--trim-from);
-  background: #32492c; border-block: 1px solid #759668;
+  position: absolute; inset-block: 0; border: 1px solid #759668; border-radius: .15rem;
+  background: #32492c;
 }
-.trim-track[data-invalid] .trim-retained { background: #51363b; border-color: var(--danger); }
+.trim-retained[data-selected] { background: #466837; border-color: var(--accent); z-index: 1; }
+.trim-track[data-invalid] .trim-retained[data-selected] { background: #51363b; border-color: var(--danger); }
+.trim-segments {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .35rem;
+  margin: .5rem 0 .65rem; color: var(--muted); font-size: .78rem;
+}
+.trim-segments button { padding: .25rem .5rem; font: inherit; font-variant-numeric: tabular-nums; }
+.trim-segments button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .trim-slider {
   position: absolute; inset: 0; appearance: none; border: 0; border-radius: 0;
   width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; background: transparent;

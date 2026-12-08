@@ -103,6 +103,44 @@ def test_manual_stop_drains_only_already_started_work_and_preserves_three_of_fiv
         assert all(request(reopened, "HEAD", clip["preview_url"])[0] == 200 for clip in final["clips"])
 
 
+def test_stopping_one_click_leaves_an_independent_split_export_running(tmp_path, ffmpeg_available):
+    from clipkit.workbench_fixtures import FixtureAsr, FixtureChat, FixtureSource
+    from test_workbench_trim import post, prepare_original, wait_for
+
+    entered, release = threading.Event(), threading.Event()
+
+    class PausedManualAsr(FixtureAsr):
+        def transcribe(self, audio_path, *, language):
+            entered.set()
+            assert release.wait(15)
+            return super().transcribe(audio_path, language=language)
+
+    app = Workbench(tmp_path / "runs", source=FixtureSource(), asr=PausedManualAsr(), llm=FixtureChat(),
+                    select=lambda _job: pytest.fail("stopped one-click task reached selection"))
+    ranges = [{"start": 3, "end": 6}, {"start": 10, "end": 15}]
+    with running(app) as port:
+        source = prepare_original(port)
+        status, _, body = post(port, "/api/trim", {"source_id": source["id"], "source_ranges": ranges})
+        try:
+            assert status == 202 and entered.wait(15), body
+            edit_id = json.loads(body)["edit"]["id"]
+            status, _, body = start(port, FIXTURE_LINK, 2)
+            assert status == 202
+            run = json.loads(body)["run"]
+            assert current(port)["status"] == "queued"
+            assert stop(port, run["id"])[0] == 202
+        finally:
+            release.set()
+        edit = wait_for(port, f"/api/trim/{edit_id}", "edit", "queued", "running")
+        assert edit["status"] == "completed" and edit["source_ranges"] == ranges, edit
+        assert edit["source_id"] == source["id"]
+        assert request(port, "HEAD", edit["preview_url"])[0] == 200
+        final = finished(port)
+        assert final["status"] == "incomplete" and final["reason_code"] == "manual_stop"
+        assert final["delivered"] == 0 and final["spent_usd"] == 0.0
+        assert all(stage["status"] == "pending" for stage in final["stages"])
+
+
 @pytest.mark.parametrize("approved,last_tokens,total,reason", [
     (False, 500, 2.4, "budget_approval"),
     (True, 1100, 3.0, "budget_limit"),

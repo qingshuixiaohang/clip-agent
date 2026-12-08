@@ -102,18 +102,21 @@
           <span>00:00.000</span><span id="trim-position"></span><span id="trim-total"></span>
         </div>
         <div id="trim-track" class="trim-track" role="group" aria-label="单轨原片时间线">
-          <div class="trim-rail" aria-hidden="true"><span class="trim-retained"></span></div>
+          <div id="trim-rail" class="trim-rail" aria-hidden="true"></div>
           <input id="trim-seek" class="trim-slider trim-seek" type="range" min="0" step="0.001" aria-label="播放位置">
           <input id="trim-in" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动起点">
           <input id="trim-out" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动终点">
         </div>
+        <div class="trim-segments" id="trim-segments" role="group" aria-label="选择保留区间"></div>
         <div class="trim-fields">
           <label for="trim-start">起点（秒）<input id="trim-start" type="number" min="0" step="0.001" required></label>
           <label for="trim-end">终点（秒）<input id="trim-end" type="number" min="0" step="0.001" required></label>
           <output id="trim-length" for="trim-start trim-end"></output>
         </div>
         <div class="trim-buttons">
-          <button id="trim-play" type="button" disabled>播放选段</button>
+          <button id="trim-play" type="button" disabled>播放保留区间</button>
+          <button id="trim-split" type="button" disabled>在播放点切开</button>
+          <button id="trim-remove" type="button" disabled>删除选中段</button>
           <button id="trim-save" type="button" class="primary" disabled>生成双语 MP4</button>
         </div>
       </div>

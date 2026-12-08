@@ -257,7 +257,7 @@ def test_multi_p_choice_binds_direct_and_ai_seeded_trims_to_their_originals(tmp_
         calls_before = models.calls.copy()
         seeded = export_range(port, original["id"], **clip["source_range"])
         assert seeded["status"] == "completed" and seeded["source_id"] == original["id"], seeded
-        assert seeded["source_range"] == clip["source_range"] and models.calls == calls_before
+        assert seeded["source_ranges"] == [clip["source_range"]] and models.calls == calls_before
         status, _, seeded_mp4 = request(port, "GET", seeded["download_url"])
         assert status == 200
         assert transport.play_requests == [611, 922]

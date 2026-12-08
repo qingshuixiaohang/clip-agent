@@ -27,7 +27,7 @@ _SOURCE_ROUTE = re.compile(r"/media/([0-9a-f]{32})/source/([0-9a-f]{32})\.mp4")
 _EDIT_ROUTE = re.compile(r"/api/(source|trim)/([0-9a-f]{32})")
 _POST_FIELDS = {
     "/api/run": {"link", "count"}, "/api/source": {"link"},
-    "/api/trim": {"source_id", "source_range"},
+    "/api/trim": {"source_id", "source_ranges"},
 }
 _MAX_BODY_BYTES = 4096
 _CSP = (
@@ -147,7 +147,7 @@ class _Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/source":
                 result = {"source": workbench.prepare_source(payload["link"])}
             else:
-                result = {"edit": workbench.trim.export(payload["source_id"], payload["source_range"])}
+                result = {"edit": workbench.trim.export(payload["source_id"], payload["source_ranges"])}
         except PageChoiceRequired as exc:
             self._send_json(422, {"pages": [asdict(page) for page in exc.pages], "error": str(exc)})
         except (InvalidRun, InvalidTrim) as exc:
