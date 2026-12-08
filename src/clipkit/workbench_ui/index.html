@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>剪辑台 · Clip Agent</title>
   <link rel="stylesheet" href="/workbench.css">
+  <link rel="stylesheet" href="/workbench-trim.css">
+  <script src="/workbench-trim.js" defer></script>
   <script src="/workbench.js" defer></script>
 </head>
 <body>
@@ -21,10 +23,11 @@
     <section class="panel preview" aria-labelledby="preview-heading">
       <header class="panel-heading">
         <div><p class="kicker">MONITOR</p><h1 id="preview-heading">成片预览</h1></div>
-        <span class="tag">中日双语 · MP4</span>
+        <span id="preview-tag" class="tag">中日双语 · MP4</span>
       </header>
-      <div class="screen">
+      <div class="screen" id="preview-screen">
         <video id="player" controls playsinline preload="metadata" aria-label="成片预览" hidden></video>
+        <video id="trim-player" playsinline preload="metadata" aria-label="原片区间预览" hidden></video>
         <div id="placeholder" class="placeholder">
           <span class="play-mark" aria-hidden="true">▷</span>
           <p id="preview-hint">等待成片</p>
@@ -68,14 +71,45 @@
       <p id="result-message" class="panel-foot" role="status">暂无成片。</p>
       <div id="result" class="result-item" hidden>
         <div><p id="clip-title" class="clip-title"></p><small id="clip-detail"></small></div>
-        <a id="download" class="download">保存 MP4</a>
+        <div class="clip-actions">
+          <button id="preview-ai" class="link-button" type="button" hidden>预览 AI 成片</button>
+          <button id="trim-ai" class="link-button" type="button" disabled>从 AI 区间开剪</button>
+          <a id="download" class="download">保存 MP4</a>
+        </div>
       </div>
     </section>
 
     <section class="panel editor-space" aria-labelledby="editor-heading">
-      <p class="kicker">WORKSPACE</p>
-      <h2 id="editor-heading">剪辑工作区</h2>
-      <p>此处预留给原片区间和手动剪辑。当前仅支持一键剪。</p>
+      <header class="trim-heading">
+        <div><p class="kicker">WORKSPACE</p><h2 id="editor-heading">手动剪辑</h2></div>
+        <button id="prepare-original" type="button" class="link-button" disabled>从原片开剪</button>
+      </header>
+      <p id="trim-origin" class="trim-origin">填入录播链接后，从原片开剪；也可从 AI 成片打开原片区间。</p>
+      <div id="trim-editor" hidden>
+        <div class="trim-ruler" aria-hidden="true">
+          <span>00:00.000</span><span id="trim-position"></span><span id="trim-total"></span>
+        </div>
+        <div id="trim-track" class="trim-track" role="group" aria-label="单轨原片时间线">
+          <div class="trim-rail" aria-hidden="true"><span class="trim-retained"></span></div>
+          <input id="trim-seek" class="trim-slider trim-seek" type="range" min="0" step="0.001" aria-label="播放位置">
+          <input id="trim-in" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动起点">
+          <input id="trim-out" class="trim-slider trim-bound" type="range" min="0" step="0.001" aria-label="拖动终点">
+        </div>
+        <div class="trim-fields">
+          <label for="trim-start">起点（秒）<input id="trim-start" type="number" min="0" step="0.001" required></label>
+          <label for="trim-end">终点（秒）<input id="trim-end" type="number" min="0" step="0.001" required></label>
+          <output id="trim-length" for="trim-start trim-end"></output>
+        </div>
+        <div class="trim-buttons">
+          <button id="trim-play" type="button" disabled>播放选段</button>
+          <button id="trim-save" type="button" class="primary" disabled>生成双语 MP4</button>
+        </div>
+      </div>
+      <p id="trim-status" class="trim-status" role="status" hidden></p>
+      <section id="trim-outputs" class="trim-outputs" aria-labelledby="trim-outputs-heading" hidden>
+        <h3 id="trim-outputs-heading">手动成片</h3>
+        <ul id="trim-output-list"></ul>
+      </section>
     </section>
   </main>
 </body>

@@ -14,9 +14,11 @@ from .coarse import CANDIDATES_PATH
 from .errors import ClipkitError
 from .jobio import load_job, load_state, read_json, write_json
 from .llm import JsonChatProvider
+from .media import managed_media_file as _managed_file
 from .prepare import prepare_job
 from .produce import produce_job
 from .selection import SELECTION_PATH
+from .workbench_trim import WorkbenchTrim
 
 STAGES = (
     "source", "probe", "audio", "transcribe", "coarse", "select",
@@ -112,7 +114,7 @@ class _Run:
                     return "failed"
             return "done"
 
-        clips = [self.clip.payload(self.id)] if self.clip else []
+        clips = [{**self.clip.payload(self.id), "source_id": self.source_id}] if self.clip else []
         return {
             "id": self.id,
             "source_id": self.source_id,
@@ -136,6 +138,9 @@ class Workbench:
         llm: JsonChatProvider,
         select: Callable[[Path], None],
         fixture_link: str | None = None,
+        asr_price_per_hour_usd: float = 0.0,
+        llm_price_per_1m_input_usd: float = 0.0,
+        llm_price_per_1m_output_usd: float = 0.0,
     ):
         self.runs_dir = runs_dir.resolve()
         self.fixture_link = fixture_link
@@ -147,6 +152,12 @@ class Workbench:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipkit-workbench")
         self._current: _Run | None = None
         self._media: dict[tuple[str, str], Path] = {}
+        self._asr_price = asr_price_per_hour_usd
+        self._llm_prices = (llm_price_per_1m_input_usd, llm_price_per_1m_output_usd)
+        self.trim = WorkbenchTrim(
+            self.runs_dir, source, self._worker, asr=asr, llm=llm,
+            asr_price=self._asr_price, llm_prices=self._llm_prices,
+        )
 
     def __enter__(self):
         return self
@@ -175,6 +186,8 @@ class Workbench:
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
         with self._lock:
             path = self._media.get((run_id, clip_id))
+        if path is None:
+            path = self.trim.media_file(run_id, clip_id)
         if path is None:
             return None
         try:
@@ -213,6 +226,10 @@ class Workbench:
             prepared = prepare_job(
                 source_path, run_dir / "jobs", asr_provider=self._asr,
                 llm_provider=self._llm, on_stage=enter_stage,
+                asr_price_per_hour_usd=self._asr_price,
+                llm_price_per_1m_input_usd=self._llm_prices[0],
+                llm_price_per_1m_output_usd=self._llm_prices[1],
+                on_probe=lambda probe: self.trim.attach_source(run_dir, run.source_id, run.source.link, probe),
             )
             job_dir = Path(prepared["job_dir"])
             relative_job = job_dir.relative_to(run_dir).as_posix()
@@ -248,7 +265,11 @@ class Workbench:
                 return
             selection = _Selection(selection_id, selected["title"], selected["start"], selected["end"])
 
-            result = produce_job(job_dir, self._llm, on_stage=enter_stage)
+            result = produce_job(
+                job_dir, self._llm, on_stage=enter_stage,
+                price_per_1m_input_usd=self._llm_prices[0],
+                price_per_1m_output_usd=self._llm_prices[1],
+            )
             check = result["check"]
             if not check["ok"]:
                 reasons = "、".join(
@@ -278,10 +299,3 @@ class Workbench:
         with self._lock:
             run.status = "incomplete"
             run.message = message
-
-
-def _managed_file(path: Path, directory: Path) -> Path:
-    # Run roots are local configuration; URLs select only registered media IDs.
-    if not path.is_relative_to(directory) or path.resolve(strict=True) != path or not path.is_file():
-        raise ClipkitError("媒体文件不在任务管理的目录中")
-    return path

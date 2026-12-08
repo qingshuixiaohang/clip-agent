@@ -30,6 +30,7 @@ let connectionReady = false;
 let submitting = false;
 let current;
 let clipId = null;
+const trimEditor = new TrimEditor({link, aiPlayer: player});
 
 function syncForm() {
   const active = current && (current.status === "queued" || current.status === "running");
@@ -38,6 +39,7 @@ function syncForm() {
   fillFixture.disabled = locked || !fixtureLink;
   start.disabled = locked || !connectionReady;
   start.textContent = active ? "正在处理" : "一键剪";
+  trimEditor.sync(current, connectionReady && !submitting);
 }
 
 function showError(message) {
