@@ -8,18 +8,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .workbench import BusyRun, InvalidRun, PageChoiceRequired, RunStorageError, Workbench
+from .workbench_trim import BusyTrim, InvalidTrim, UnknownTrim
 
 _ASSETS = Path(__file__).with_name("workbench_ui")
 _PAGES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
     "/workbench.js": ("workbench.js", "text/javascript; charset=utf-8"),
+    "/workbench-trim.css": ("workbench-trim.css", "text/css; charset=utf-8"),
+    "/workbench-trim.js": ("workbench-trim.js", "text/javascript; charset=utf-8"),
     "/workbench-history.css": ("workbench-history.css", "text/css; charset=utf-8"),
     "/workbench-history.js": ("workbench-history.js", "text/javascript; charset=utf-8"),
 }
 _RUN_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})")
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
 _SOURCE_ROUTE = re.compile(r"/media/([0-9a-f]{32})/source/([0-9a-f]{32})\.mp4")
+_EDIT_ROUTE = re.compile(r"/api/(source|trim)/([0-9a-f]{32})")
+_POST_FIELDS = {
+    "/api/run": {"link", "count"}, "/api/source": {"link"},
+    "/api/trim": {"source_id", "source_range"},
+}
 _MAX_BODY_BYTES = 4096
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -60,6 +68,20 @@ class _Handler(BaseHTTPRequestHandler):
             else:
                 self._send_json(200, {"run": run})
             return
+        match = _EDIT_ROUTE.fullmatch(self.path)
+        if match:
+            kind, resource_id = match.groups()
+            workbench = self.server.workbench
+            try:
+                if kind == "source":
+                    result = {"source": workbench.trim_source(resource_id)}
+                else:
+                    result = {"edit": workbench.trim.edit(resource_id)}
+            except UnknownTrim as exc:
+                self._send_json(404, {"error": str(exc)})
+            else:
+                self._send_json(200, result)
+            return
         if self.path in _PAGES:
             filename, content_type = _PAGES[self.path]
             self._send(200, content_type, (_ASSETS / filename).read_bytes())
@@ -95,7 +117,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if not self._allow():
             return
-        if self.path != "/api/run":
+        fields = _POST_FIELDS.get(self.path)
+        if fields is None:
             self._send_json(404, {"error": "找不到此剪辑台资源。"})
             return
         if (
@@ -108,23 +131,31 @@ class _Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise ValueError
             payload = json.loads(body)
-            if not isinstance(payload, dict) or set(payload) != {"link", "count"}:
+            if not isinstance(payload, dict) or set(payload) != fields:
                 raise ValueError
         except (ValueError, RecursionError):
-            self._send_json(400, {"error": "需要录播链接和指定成片数。"})
+            self._send_json(400, {"error": "请求字段不正确。"})
             return
+        workbench = self.server.workbench
         try:
-            run = self.server.workbench.start(payload["link"], payload["count"])
+            if self.path == "/api/run":
+                result = {"run": workbench.start(payload["link"], payload["count"])}
+            elif self.path == "/api/source":
+                result = {"source": workbench.prepare_source(payload["link"])}
+            else:
+                result = {"edit": workbench.trim.export(payload["source_id"], payload["source_range"])}
         except PageChoiceRequired as exc:
             self._send_json(422, {"pages": [asdict(page) for page in exc.pages], "error": str(exc)})
-        except InvalidRun as exc:
+        except (InvalidRun, InvalidTrim) as exc:
             self._send_json(400, {"error": str(exc)})
-        except BusyRun as exc:
+        except UnknownTrim as exc:
+            self._send_json(404, {"error": str(exc)})
+        except (BusyRun, BusyTrim) as exc:
             self._send_json(409, {"error": str(exc)})
         except RunStorageError as exc:
             self._send_json(503, {"error": str(exc)})
         else:
-            self._send_json(202, {"run": run})
+            self._send_json(202, result)
 
     def _allow(self) -> bool:
         # Reject DNS rebinds and off-origin browser requests to the local service.
@@ -141,12 +172,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _serve_mp4(self, path: Path | None, download_name: str | None = None) -> None:
         if path is None:
-            self._send_json(404, {"error": "此媒体不可用。"})
+            self._send_json(404, {"error": "此媒体文件不可用。"})
             return
         try:
             media = path.open("rb")
         except OSError:
-            self._send_json(404, {"error": "此媒体不可用。"})
+            self._send_json(404, {"error": "此媒体文件不可用。"})
             return
         with media:
             size = os.fstat(media.fileno()).st_size

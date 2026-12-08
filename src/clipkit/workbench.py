@@ -14,9 +14,11 @@ from .coarse import CANDIDATES_PATH
 from .errors import BudgetExceeded, ClipkitError
 from .jobio import load_job, read_json, write_json
 from .llm import JsonChatProvider
+from .media import managed_media_file as _managed_file
 from .prepare import prepare_job
 from .workbench_batch import BatchIncomplete, produce_batch
 from .workbench_history import ACTIVE, RunHistory, clip_urls, source_url
+from .workbench_trim import UnknownTrim, WorkbenchTrim
 
 STAGES = (
     "source", "probe", "audio", "transcribe", "coarse", "select",
@@ -85,9 +87,10 @@ class _Clip:
     selection: _Selection
     duration: float
 
-    def payload(self, run_id: str) -> dict:
+    def payload(self, run_id: str, source_id: str) -> dict:
         return {
             "id": self.id,
+            "source_id": source_id,
             "selection_id": self.selection.id,
             "title": self.selection.title,
             "duration_seconds": self.duration,
@@ -119,7 +122,7 @@ class _Run:
                 return "running"
             return "done"
 
-        clips = [clip.payload(self.id) for clip in self.clips]
+        clips = [clip.payload(self.id, self.source_id) for clip in self.clips]
         return {
             "id": self.id,
             "source_id": self.source_id,
@@ -165,6 +168,10 @@ class Workbench:
         self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="clipkit-workbench")
         self._current: _Run | None = None
         self._history = RunHistory(self.runs_dir)
+        self.trim = WorkbenchTrim(
+            self.runs_dir, source, self._worker, asr=asr, llm=llm,
+            asr_price=self._asr_price, llm_prices=(self._llm_price_in, self._llm_price_out),
+        )
 
     def __enter__(self):
         return self
@@ -188,11 +195,20 @@ class Workbench:
         with self._lock:
             return self._history.get(run_id)
 
-    def start(self, link: object, count: object) -> dict:
-        if type(count) is not int or not 1 <= count <= 10:
-            raise InvalidRun("指定成片数须为 1–10 的整数。")
+    def trim_source(self, source_id: str) -> dict:
         with self._lock:
-            self._ensure_idle()
+            try:
+                return self.trim.source(source_id)
+            except UnknownTrim:
+                run = self._history.find_source(source_id)
+                if run is None:
+                    raise
+                self.trim.restore_source(self.runs_dir / run["id"], source_id, run["link"])
+                return self.trim.source(source_id)
+
+    def _resolve_recording(self, link: object) -> SourceRef:
+        # Both ways of opening an original must resolve an explicit page before
+        # creating a job or acquiring any media.
         try:
             source = self._source.resolve(link.strip()) if isinstance(link, str) else None
         except PageChoiceRequired:
@@ -203,7 +219,18 @@ class Workbench:
             LOGGER.exception("无法解析录播来源")
             raise InvalidRun("无法读取录播信息，请稍后重试。") from None
         if source is None:
-            raise InvalidRun("当前只支持页面提供的 B 站测试录播链接。")
+            raise InvalidRun("此录播链接不可用于剪辑台。")
+        return source
+
+    def prepare_source(self, link: object) -> dict:
+        return self.trim.prepare_source(self._resolve_recording(link))
+
+    def start(self, link: object, count: object) -> dict:
+        if type(count) is not int or not 1 <= count <= 10:
+            raise InvalidRun("指定成片数须为 1–10 的整数。")
+        with self._lock:
+            self._ensure_idle()
+        source = self._resolve_recording(link)
         with self._lock:
             self._ensure_idle()
             run = _Run(uuid4().hex, source, count)
@@ -223,14 +250,21 @@ class Workbench:
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
         with self._lock:
             path = self._history.media_path(run_id, clip_id)
+        if path is None:
+            path = self.trim.media_file(run_id, clip_id)
         return self._available_media(path, run_id)
 
     def source_path(self, run_id: str, source_id: str) -> Path | None:
-        with self._lock:
-            run = self._history.get(run_id)
-        if not run or run["source_id"] != source_id or run.get("source_preview_url") != source_url(run_id, source_id):
+        try:
+            return self.trim.source_file(run_id, source_id)
+        except UnknownTrim:
+            # One-click can expose the downloaded original before probe, and
+            # old history retains its registered preview before trim attaches it.
+            with self._lock:
+                run = self._history.get(run_id)
+            if run and run["source_id"] == source_id and run.get("source_preview_url") == source_url(run_id, source_id):
+                return self._available_media(self.runs_dir / run_id / "source.mp4", run_id)
             return None
-        return self._available_media(self.runs_dir / run_id / "source.mp4", run_id)
 
     def _available_media(self, path: Path | None, run_id: str) -> Path | None:
         if path is None:
@@ -278,6 +312,7 @@ class Workbench:
             prepared = prepare_job(
                 source_path, run_dir / "jobs", asr_provider=self._asr,
                 llm_provider=self._llm, on_stage=enter_stage, coarse_top=None,
+                on_probe=lambda probe: self.trim.attach_source(run_dir, run.source_id, run.source.link, probe),
                 asr_price_per_hour_usd=self._asr_price,
                 asr_workers=self._asr_workers, language=self._language,
                 llm_price_per_1m_input_usd=self._llm_price_in,
@@ -355,10 +390,3 @@ class Workbench:
             if stage_failed and run.started:
                 run.failed_stage = run.started[-1]
             self._history.record(run.snapshot())
-
-
-def _managed_file(path: Path, directory: Path) -> Path:
-    # Run roots are local configuration; URLs select only registered media IDs.
-    if not path.is_relative_to(directory) or path.resolve(strict=True) != path or not path.is_file():
-        raise ClipkitError("媒体文件不在任务管理的目录中")
-    return path

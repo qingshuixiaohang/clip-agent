@@ -13,6 +13,7 @@ import pytest
 from clipkit.workbench import Workbench
 from clipkit.workbench_fixtures import FixtureAsr, FixtureChat, fixture_select
 from test_workbench import current, finished, request, running, start
+from test_workbench_trim import audio_pitch_at, export_range, post, wait_for
 
 
 BVID = "BV1CL4P1K7iT"
@@ -37,6 +38,7 @@ class BilibiliTransport:
         self.view_fields = {}
         self.extra_video_tracks = []
         self.streams = streams
+        self.media_by_path = {}
         self.requests = []
         self.play_requests = []
         self.downloads = []
@@ -64,7 +66,8 @@ class BilibiliTransport:
         assert target.netloc == "upos-test.bilivideo.com", url
         self.downloads.append(target.path)
         self.on_download()
-        return Response(self.streams[0 if target.path.endswith(".video") else 1])
+        default = self.streams[0 if target.path.endswith(".video") else 1]
+        return Response(self.media_by_path.get(target.path, default))
 
 
 @pytest.fixture(scope="module")
@@ -72,14 +75,14 @@ def dash_streams(tmp_path_factory):
     return synthesize_dash(tmp_path_factory.mktemp("dash"), 18)
 
 
-def synthesize_dash(folder, duration):
+def synthesize_dash(folder, duration, *, tone=523):
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.skip("ffmpeg/ffprobe 未安装")
     video, audio = folder / "picture.mp4", folder / "sound.m4a"
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error",
          "-f", "lavfi", "-i", f"testsrc2=size=320x180:rate=24:duration={duration}",
-         "-f", "lavfi", "-i", f"sine=frequency=523:duration={duration}",
+         "-f", "lavfi", "-i", f"sine=frequency={tone}:duration={duration}",
          "-map", "0:v", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
          "-map", "1:a", "-c:a", "aac", str(audio)],
         check=True, capture_output=True, timeout=20,
@@ -181,27 +184,60 @@ def test_one_p_downloads_before_paid_work_and_delivers_original_and_clip(tmp_pat
     decode_mp4(tmp_path, "saved.mp4", saved, 12)
 
 
-def test_multi_p_only_downloads_the_p_selected_on_the_same_page(tmp_path, dash_streams):
+def test_multi_p_choice_binds_direct_and_ai_seeded_trims_to_their_originals(tmp_path, dash_streams):
     transport = BilibiliTransport(dash_streams)
     transport.pages.insert(0, {"page": 2, "cid": 922, "part": "后半", "duration": 18})
+    _, transport.media_by_path["/922.audio"] = synthesize_dash(tmp_path, 18, tone=880)
     models = ModelCalls()
     with running(models.workbench(tmp_path / "runs", transport)) as port:
-        status, _, body = start(port, LINK)
-        assert status == 422, body
-        choices = json.loads(body)["pages"]
+        status, _, auto_choice = start(port, LINK)
+        assert status == 422, auto_choice
+        status, _, manual_choice = post(port, "/api/source", {"link": LINK})
+        assert status == 422 and json.loads(manual_choice) == json.loads(auto_choice)
+        choices = json.loads(manual_choice)["pages"]
         assert choices == [
             {"page": 1, "title": "前半", "link": LINK + "?p=1"},
             {"page": 2, "title": "后半", "link": LINK + "?p=2"},
         ]
+        assert post(port, "/api/source", {"link": LINK + "?p=3"})[0] == 400
         assert current(port) is None
         assert models.calls == transport.play_requests == transport.downloads == []
 
-        status, _, body = start(port, choices[1]["link"])
+        status, _, body = post(port, "/api/source", {"link": choices[0]["link"]})
         assert status == 202, body
+        source_id = json.loads(body)["source"]["id"]
+        direct = wait_for(port, f"/api/source/{source_id}", "source", "queued", "preparing")
+        assert direct["status"] == "ready" and direct["link"] == LINK + "?p=1", direct
+        assert request(port, "HEAD", direct["preview_url"])[0] == 200
+        assert transport.play_requests == [611] and models.calls == []
+        manual = export_range(port, direct["id"], 6.4, 12.8)
+        assert manual["status"] == "completed" and manual["source_id"] == direct["id"], manual
+        status, _, direct_mp4 = request(port, "GET", manual["download_url"])
+        assert status == 200 and current(port) is None and "Agent" not in models.calls
+
+        assert start(port, choices[1]["link"])[0] == 202
         run = finished(port)
         assert run["status"] == "completed" and run["link"] == LINK + "?p=2", run
-        assert transport.play_requests == [922]
-        assert transport.downloads == ["/922.video", "/922.audio"]
+        clip, = run["clips"]
+        assert clip["source_id"] == run["source_id"] != direct["id"]
+        original = wait_for(port, f"/api/source/{clip['source_id']}", "source")
+        assert original["status"] == "ready" and original["link"] == LINK + "?p=2", original
+        assert original["preview_url"] == run["source_preview_url"] != clip["preview_url"]
+        assert request(port, "HEAD", original["preview_url"])[0] == 200
+        assert request(port, "HEAD", original["preview_url"].replace(original["id"], direct["id"]))[0] == 404
+        calls_before = models.calls.copy()
+        seeded = export_range(port, original["id"], **clip["source_range"])
+        assert seeded["status"] == "completed" and seeded["source_id"] == original["id"], seeded
+        assert seeded["source_range"] == clip["source_range"] and models.calls == calls_before
+        status, _, seeded_mp4 = request(port, "GET", seeded["download_url"])
+        assert status == 200
+        assert transport.play_requests == [611, 922]
+        assert transport.downloads == ["/611.video", "/611.audio", "/922.video", "/922.audio"]
+
+    decode_mp4(tmp_path, "direct-p1.mp4", direct_mp4, 6.4)
+    decode_mp4(tmp_path, "seeded-p2.mp4", seeded_mp4, 12)
+    assert audio_pitch_at(tmp_path / "direct-p1.mp4", 1) == pytest.approx(523, abs=10)
+    assert audio_pitch_at(tmp_path / "seeded-p2.mp4", 1) == pytest.approx(880, abs=10)
 
 
 @pytest.mark.parametrize("suffix", ["?p=3", "?p=0", "?p=", "?p=2.5", "?p=1&p=2"])
@@ -584,5 +620,12 @@ def test_cli_fixture_mode_works_without_configured_services(tmp_path, dash_strea
     with cli_running(monkeypatch, "--fixture", "--runs-dir", tmp_path / "runs") as port:
         status, _, body = request(port, "GET", "/api/run")
         assert status == 200 and json.loads(body)["fixture_link"] == LINK
-        assert start(port, LINK)[0] == 202
+        shorthand = LINK.rstrip("/")
+        status, _, body = post(port, "/api/source", {"link": shorthand})
+        assert status == 202, body
+        source_id = json.loads(body)["source"]["id"]
+        original = wait_for(port, f"/api/source/{source_id}", "source", "queued", "preparing")
+        assert original["status"] == "ready" and original["link"] == LINK
+        assert request(port, "HEAD", original["preview_url"])[0] == 200
+        assert start(port, shorthand)[0] == 202
         assert finished(port)["status"] == "completed"

@@ -80,6 +80,12 @@ class RunHistory:
         entry = self._entries.get(run_id)
         return deepcopy(entry.run) if entry else None
 
+    def find_source(self, source_id: str) -> dict | None:
+        return next((
+            deepcopy(entry.run) for entry in self._entries.values()
+            if entry.run["source_id"] == source_id
+        ), None)
+
     def latest(self) -> dict | None:
         run_id = next(reversed(self._entries), None)
         return self.get(run_id) if run_id else None

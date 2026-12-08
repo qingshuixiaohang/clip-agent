@@ -24,6 +24,7 @@ def prepare_job(
     coarse: bool = True,
     coarse_top: int | None = 15,
     on_stage: Callable[[str], None] | None = None,
+    on_probe: Callable[[dict], None] | None = None,
 ) -> dict:
     """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
     if on_stage:
@@ -32,6 +33,8 @@ def prepare_job(
     job_dir = Path(run["job_dir"])
     if run.get("error"):
         raise ClipkitError(run["error"])
+    if on_probe:
+        on_probe(run)
 
     if on_stage:
         on_stage("audio")

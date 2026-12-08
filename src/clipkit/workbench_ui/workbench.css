@@ -55,7 +55,6 @@ button, a { -webkit-tap-highlight-color: transparent; }
 .controls { grid-area: controls; }
 .results { grid-area: results; }
 .editor-space { grid-area: space; min-height: 6.8rem; }
-.editor-space p:last-child { margin-top: .42rem; color: var(--muted); font-size: .84rem; }
 .screen {
   aspect-ratio: 16 / 9; display: grid; place-items: center;
   border-radius: .55rem; border: 1px solid var(--line); background: #0a0c10; overflow: hidden;
@@ -75,8 +74,7 @@ input, #source-page {
   border: 1px solid var(--line); color: var(--text); background: var(--inset); border-radius: .42rem;
 }
 input::placeholder { color: var(--muted); }
-#page-picker, #source-preview { margin-top: .65rem; }
-#source-preview summary { cursor: pointer; margin-bottom: .42rem; }
+#page-picker { margin-top: .65rem; }
 .source-field, .submit-row { display: flex; gap: .55rem; align-items: flex-end; }
 .submit-row { margin-top: .65rem; }
 .count-field { flex: 0 0 6.2rem; }
@@ -124,7 +122,7 @@ form .error { margin-top: .45rem; font-size: .8rem; }
 
 @media (max-width: 850px) {
   .masthead-inner, .workbench { width: calc(100% - 1.5rem); }
-  .workbench { grid-template: "controls" "preview" "results" "space" / minmax(0, 1fr); }
+  .workbench { grid-template: "controls" "preview" "space" "results" / minmax(0, 1fr); }
 }
 @media (max-width: 390px) {
   .source-field { align-items: stretch; flex-direction: column; }

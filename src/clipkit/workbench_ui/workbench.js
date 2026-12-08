@@ -8,7 +8,6 @@ const count = $("count");
 const start = $("start");
 const fillFixture = $("fill-fixture");
 const sourcePage = $("source-page");
-const original = $("source-player");
 const labels = {
   source: "下载原录播", probe: "读取媒体信息", audio: "抽取音频", transcribe: "日语转写",
   coarse: "粗筛", select: "Agent 选片", translate: "翻译", subtitles: "生成字幕",
@@ -35,9 +34,12 @@ let connectionReady = false;
 let submitting = false;
 let current;
 let clipId = null;
-let sourceUrl = null;
 const clipRows = new Map();
-const runHistory = createRunHistory((run) => renderResults(run ?? current, Boolean(run)), runStatus);
+const trimEditor = new TrimEditor({submitRecording, aiPlayer: player, aiResults: $("result")});
+const runHistory = createRunHistory((run) => {
+  trimEditor.monitor("ai");
+  renderResults(run ?? current, Boolean(run));
+}, runStatus);
 
 function previewClip(clip) {
   if (clip && clip.id !== clipId) {
@@ -54,7 +56,7 @@ function previewClip(clip) {
   }
 }
 
-function renderClips(clips) {
+function renderClips(clips, sourceId) {
   const list = $("result");
   const ids = new Set(clips.map((clip) => clip.id));
   for (const [id, {row}] of clipRows) {
@@ -72,22 +74,36 @@ function renderClips(clips) {
     button.className = "clip-title clip-preview";
     button.textContent = clip.title;
     button.setAttribute("aria-label", `预览：${clip.title}`);
-    button.addEventListener("click", () => previewClip(clip));
+    button.addEventListener("click", () => {
+      trimEditor.monitor("ai");
+      previewClip(clip);
+    });
     const detail = document.createElement("small");
     const {start, end} = clip.source_range;
     detail.textContent = `自检通过 · ${Number(clip.duration_seconds).toFixed(1)} 秒 · 原片 ${start}–${end} 秒`;
     info.append(button, detail);
+    const actions = document.createElement("div");
+    actions.className = "clip-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "link-button";
+    edit.dataset.trimAi = clip.id;
+    edit.textContent = "从 AI 区间开剪";
+    edit.setAttribute("aria-label", `从 AI 区间开剪：${clip.title}`);
+    edit.addEventListener("click", () => trimEditor.openAiRange(clip, clip.source_id ?? sourceId));
     const download = document.createElement("a");
     download.className = "download";
     download.textContent = "保存 MP4";
     download.href = clip.download_url;
     download.setAttribute("aria-label", `保存 MP4：${clip.title}`);
-    row.append(info, download);
+    actions.append(edit, download);
+    row.append(info, actions);
     list.append(row);
     clipRows.set(clip.id, {row, button});
   }
   list.hidden = clips.length === 0;
   previewClip(clips.find((clip) => clip.id === clipId) ?? clips[0]);
+  trimEditor.updateControls();
 }
 
 function syncForm() {
@@ -96,8 +112,10 @@ function syncForm() {
   link.disabled = count.disabled = locked;
   fillFixture.disabled = locked || !fixtureLink;
   sourcePage.disabled = locked || !pageLinks.size;
-  start.disabled = locked || !connectionReady;
+  const pageChosen = !pageLinks.size || pageLinks.has(sourcePage.value);
+  start.disabled = locked || !connectionReady || !pageChosen;
   start.textContent = active ? "正在处理" : "一键剪";
+  trimEditor.sync(current, connectionReady && !submitting, pageChosen);
 }
 
 function showError(message) {
@@ -146,17 +164,6 @@ function statusLabel(run) {
 }
 
 function renderResults(run, historical = false) {
-  const originalUrl = run?.source_preview_url ?? null;
-  $("source-preview").hidden = !originalUrl;
-  if (originalUrl !== sourceUrl) {
-    if (originalUrl) original.src = originalUrl;
-    else {
-      original.removeAttribute("src");
-      original.load();
-      $("source-preview").open = false;
-    }
-  }
-  sourceUrl = originalUrl;
   const clips = run?.clips ?? [];
   const stage = run?.stages.find((item) => item.status === "running");
   $("results-heading").textContent = historical ? "历史成片" : "成片";
@@ -167,7 +174,7 @@ function renderResults(run, historical = false) {
   $("result-message").hidden = !run?.message && clips.length > 0;
   $("result-message").textContent = run?.message || (run ? "通过自检后显示成片。" : "暂无成片。");
   $("result-message").classList.toggle("error", run?.status === "incomplete");
-  renderClips(clips);
+  renderClips(clips, run?.source_id);
 }
 
 let requestVersion = 0;
@@ -213,32 +220,42 @@ fillFixture.addEventListener("click", () => {
   link.dispatchEvent(new Event("input"));
   link.focus();
 });
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  if (start.disabled) return;
+sourcePage.addEventListener("change", () => {
+  showError(null);
+  syncForm();
+});
+
+async function submitRecording(action) {
+  if (submitting || !connectionReady || !link.reportValidity()) return;
   const selectedLink = pageLinks.size ? pageLinks.get(sourcePage.value) : link.value.trim();
   if (!selectedLink) return;
-  const body = JSON.stringify({link: selectedLink, count: count.valueAsNumber});
   requestVersion += 1;
   submitting = true;
   showError(null);
   syncForm();
+  let needsPage = false;
   try {
-    const response = await fetch("/api/run", {method: "POST", headers: {"Content-Type": "application/json"}, body});
-    const data = await response.json();
-    if (response.ok) {
-      render(data.run);
-      runHistory.followLatest();
-    } else if (response.status === 422 && Array.isArray(data.pages)) {
-      showPages(data.pages);
-    } else {
-      showError(data.error);
-    }
-  } catch {
-    showError("未收到提交结果，正在刷新本机任务状态。");
+    return await action(selectedLink);
+  } catch (error) {
+    needsPage = error.status === 422 && Array.isArray(error.pages);
+    if (needsPage) showPages(error.pages);
+    showError(error.message);
   } finally {
     submitting = false;
     syncForm();
+    if (needsPage) sourcePage.focus();
+  }
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (start.disabled) return;
+  const data = await submitRecording((selectedLink) => workbenchRequest("/api/run", {
+    link: selectedLink, count: count.valueAsNumber,
+  }));
+  if (data) {
+    render(data.run);
+    runHistory.followLatest();
   }
 });
 render(null);

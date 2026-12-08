@@ -39,6 +39,7 @@ def translate_range(
     context_seconds: float = 60.0,
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
+    known_source_cues: dict[tuple[float, float, str], str] | None = None,
 ) -> dict:
     if start < 0:
         raise ClipkitError("开始时间不能为负数")
@@ -104,6 +105,10 @@ def translate_range(
         "context_after": context_after,
         "glossary_text": glossary_text,
     }
+    known = known_source_cues or {}
+    cached_targets = [known.get((line["start"], line["end"], line["text"])) for line in lines]
+    if any(cached_targets):
+        base_fingerprint["cached_targets"] = cached_targets
 
     def _fingerprints(terms: list[dict] | None) -> tuple[str, str]:
         content = fingerprint(
@@ -187,6 +192,7 @@ def translate_range(
             context_before=context_before,
             context_after=context_after,
             content_fingerprint=content_fingerprint,
+            cached_targets=cached_targets,
             price_in=price_per_1m_input_usd,
             price_out=price_per_1m_output_usd,
         )
@@ -234,6 +240,7 @@ def _run_translation(
     context_before: str,
     context_after: str,
     content_fingerprint: str,
+    cached_targets: list[str | None],
     price_in: float,
     price_out: float,
 ) -> dict:
@@ -241,34 +248,41 @@ def _run_translation(
 
     response_path = folder / "response.json"
     meta_path = folder / "response.meta.json"
-    cached = _load_cached(response_path, meta_path, content_fingerprint)
-    if cached is None:
-        user_payload = {
-            "task": "translate",
-            "glossary": glossary,
-            "context_before": context_before,
-            "context_after": context_after,
-            "lines": [
-                {"index": index, "text": line["text"]}
-                for index, line in enumerate(lines)
-            ],
-        }
-        raw, usage = request(TRANSLATE_SYSTEM, json.dumps(user_payload, ensure_ascii=False))
-        meta = {
-            "provider": provider.name,
-            "model": provider.model,
-            "prompt_version": PROMPT_VERSION,
-            "content_fingerprint": content_fingerprint,
-            "usage": usage,
-            "requested_at": now(),
-        }
-        write_json(response_path, raw)
-        write_json(meta_path, meta)
-    else:
-        raw, meta = cached
+    pending = [line for line, target in zip(lines, cached_targets) if not target]
+    usage = {}
+    translated = iter(())
+    if pending:
+        cached = _load_cached(response_path, meta_path, content_fingerprint)
+        if cached is None:
+            user_payload = {
+                "task": "translate",
+                "glossary": glossary,
+                "context_before": context_before,
+                "context_after": context_after,
+                "lines": [
+                    {"index": index, "text": line["text"]}
+                    for index, line in enumerate(pending)
+                ],
+            }
+            raw, usage = request(
+                TRANSLATE_SYSTEM, json.dumps(user_payload, ensure_ascii=False)
+            )
+            meta = {
+                "provider": provider.name,
+                "model": provider.model,
+                "prompt_version": PROMPT_VERSION,
+                "content_fingerprint": content_fingerprint,
+                "usage": usage,
+                "requested_at": now(),
+            }
+            write_json(response_path, raw)
+            write_json(meta_path, meta)
+        else:
+            raw, meta = cached
+        translated = iter(_parse_translations(raw, len(pending)))
+        usage = meta.get("usage") or {}
 
-    translations = _parse_translations(raw, len(lines))
-    usage = meta.get("usage") or {}
+    translations = [target or next(translated) for target in cached_targets]
     usage_total = {
         "prompt_tokens": int(glossary_usage.get("prompt_tokens") or 0)
         + int(usage.get("prompt_tokens") or 0),
