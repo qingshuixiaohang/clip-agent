@@ -15,6 +15,7 @@ from .jobio import load_job, read_json, write_json
 from .jobs import run_job
 from .llm import JsonChatProvider
 from .media import managed_media_file
+from .paid_requests import PaidRequests
 from .workbench_history import source_url
 from .workbench_trim_render import MissingSubtitles, render_trim
 
@@ -277,6 +278,8 @@ class WorkbenchTrim:
                 source_ranges=tuple((span.start, span.end) for span in edit.source_ranges),
                 asr=self._asr, llm=self._llm,
                 asr_price=self._asr_price, llm_prices=self._llm_prices,
+                # Share the source job's ledger, not the AI run's Stop state.
+                paid=PaidRequests(self._lock, admit_work=lambda: None, on_spend=lambda *_: None),
             )
             path = managed_media_file(Path(result["output_path"]), edit_dir)
             write_json(edit_dir / "edit.json", {

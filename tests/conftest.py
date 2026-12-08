@@ -402,6 +402,9 @@ class _FakeLlmServer(http.server.ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
         self.calls = []
         self.fail_at = None
+        self.failure_status = 500
+        self.failure_usage = None
+        self.usage_by_task = {}
 
 
 class _FakeLlmHandler(http.server.BaseHTTPRequestHandler):
@@ -434,8 +437,11 @@ class _FakeLlmHandler(http.server.BaseHTTPRequestHandler):
         )
 
         if self.server.fail_at is not None and len(self.server.calls) == self.server.fail_at:
-            data = b'{"error":"injected llm failure"}'
-            self.send_response(500)
+            error = {"error": "injected llm failure"}
+            if self.server.failure_usage is not None:
+                error["usage"] = self.server.failure_usage
+            data = json.dumps(error).encode("utf-8")
+            self.send_response(self.server.failure_status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -495,11 +501,11 @@ class _FakeLlmHandler(http.server.BaseHTTPRequestHandler):
                     "finish_reason": "stop",
                 }
             ],
-            "usage": {
+            "usage": self.server.usage_by_task.get(task, {
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
-            },
+            }),
         }
         data = json.dumps(response, ensure_ascii=False).encode("utf-8")
         self.send_response(200)

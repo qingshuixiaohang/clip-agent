@@ -138,7 +138,6 @@ def transcribe(wav):
 class Providers(ThreadingHTTPServer):
     def __init__(self, folder):
         self.folder = folder
-        self.failed_runs = set()
         self.counts = defaultdict(int)
         super().__init__(("127.0.0.1", 0), ProviderHandler)
 
@@ -171,14 +170,6 @@ class ProviderHandler(BaseHTTPRequestHandler):
             value = {"terms": []}
         else:
             assert task == "translate"
-            trigger = folder / "translation-timeout"
-            if trigger.is_file():
-                run = trigger.read_text(encoding="utf-8")
-                if run not in self.server.failed_runs:
-                    self.server.failed_runs.add(run)
-                    record(folder, "timeout", run=run, status=504, prompt_tokens=15)
-                    self.reply({"error": "synthetic timeout", "usage": {"prompt_tokens": 15}}, status=504)
-                    return
             value = {"lines": [{"index": row["index"], "target": LINES[row["text"]]} for row in payload["lines"]]}
         self.reply({"choices": [{"message": {"content": json.dumps(value)}}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 10}})
@@ -198,15 +189,31 @@ def select():
     folder = run.parents[1]
     case = CASES[read_json(run / "run.json")["source"]["bvid"]]
     assert Path.cwd() == job and "--restricted" in sys.argv and "--candidate" in sys.argv[sys.argv.index("-p") + 1]
+    assert sys.argv[sys.argv.index("--output-format") + 1] == "stream-json" and "--verbose" in sys.argv
     assert sys.argv[sys.argv.index("--model") + 1] == "acceptance-agent"
     assert all(key not in os.environ for key in ("CLIPKIT_ASR_API_KEY", "CLIPKIT_LLM_API_KEY"))
     request = read_json(job / "artifacts/workbench-selection-request.json")
     slot, retry = len(request["delivered"]), bool(request["retry_reason"])
     allowance = float(sys.argv[sys.argv.index("--max-budget-usd") + 1])
     record(folder, "agent", case=case, run=run.name, slot=slot + 1, retry=retry, allowance=allowance)
+    usage = {"input_tokens": 20, "output_tokens": 5}
     if case == "resume" and slot == 1 and not retry:
         hold(folder, "early", run.name)
-    if slot == 3 and case in {"stop", "budget"}:
+    if case == "resume" and slot == 3:
+        marker = run / "scripted-agent-504"
+        if not marker.is_file():
+            marker.touch()
+            record(folder, "agent_timeout", run=run.name, status=504, usage=usage)
+            print(json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                              "errors": ["API Error: 504 synthetic diagnostic"], "usage": usage,
+                              "total_cost_usd": 9.99}), flush=True)
+            return 1
+    if case == "stop" and slot == 3:
+        print(json.dumps({"type": "assistant", "message": {"id": "scripted-turn-1", "usage": usage}}), flush=True)
+        record(folder, "agent_turn_settled", run=run.name, slot=slot + 1, usage=usage)
+        hold(folder, case, run.name)
+        record(folder, "agent_later_turn", run=run.name, slot=slot + 1)
+    if case == "budget" and slot == 3:
         hold(folder, case, run.name)
 
     args = ["--evidence", "合成标记与时间轴", "--reason", "离线验收用独立时刻"]
@@ -222,19 +229,17 @@ def select():
                  "--title", f"合成时刻 {scene + 1}"]
     subprocess.run([sys.executable, "-m", "clipkit", "select", str(job), *args, "--json"],
                    check=True, stdout=subprocess.DEVNULL, timeout=15)
-    if case == "resume" and slot == 3:
-        (folder / "translation-timeout").write_text(run.name, encoding="utf-8")
-    usage = {"input_tokens": 20, "output_tokens": 5}
     if case == "budget" and slot == 3:
         usage = {"output_tokens": round(allowance * 1000) + 1}
     record(folder, "agent_settled", case=case, run=run.name, slot=slot + 1, usage=usage)
-    print(json.dumps({"result": "synthetic selection", "usage": usage, "total_cost_usd": 9.99}))
+    print(json.dumps({"type": "result", "subtype": "success", "result": "synthetic selection",
+                      "usage": usage, "total_cost_usd": 9.99}), flush=True)
+    return 0
 
 
 def main():
     if sys.argv[1:2] == ["--agent"]:
-        select()
-        return 0
+        return select()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scratch", type=Path, required=True, help="A new directory outside the checkout")
     parser.add_argument("--port", type=int, default=18765)

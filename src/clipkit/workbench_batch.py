@@ -166,10 +166,14 @@ def _nonblank(value: object) -> bool:
 
 
 def _same_moment(left: dict, right: dict) -> bool:
-    # Candidate windows can overlap or contain several highlights. Compare the real
-    # source interval and reject different edits that still centre on the same event.
     start, end = max(left["start"], right["start"]), min(left["end"], right["end"])
+    shared = end - start
     shorter = min(left["end"] - left["start"], right["end"] - right["start"])
-    return end - start >= shorter / 2 or (
-        start <= left["core_seconds"] < end and start <= right["core_seconds"] < end
-    )
+    # Two cores in the shared footage can still be different edits of one moment.
+    left_in_shared = start <= left["core_seconds"] < end
+    right_in_shared = start <= right["core_seconds"] < end
+    if left_in_shared and right_in_shared:
+        return True
+    # Allow substantial shared context only when each clip has its own core
+    # outside that context. Nearly identical cuts cannot pass by retagging an edge.
+    return shared >= shorter * 0.75 or (shared >= shorter / 2 and (left_in_shared or right_in_shared))

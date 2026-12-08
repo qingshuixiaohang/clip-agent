@@ -1094,6 +1094,8 @@ def _print_agent(result: dict) -> None:
         f"{agent.get('elapsed_seconds')} 秒，"
         f"${agent.get('cost_usd')}"
     )
+    if agent.get("usage_incomplete"):
+        print("选片 Agent 用量未完整返回，以上只包含已计花费。")
     if not result["ok"]:
         print(f"失败：{result.get('error')}")
         print(f"记录：{result['record']}")

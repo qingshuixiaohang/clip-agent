@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_DOWN
 from pathlib import Path
 
 from .errors import BudgetExceeded, ClipkitError
@@ -93,3 +94,36 @@ def ensure_budget(state: dict, note: str = "下一步") -> None:
     budget = state.get("budget") or {}
     spent = float(budget.get("spent_usd") or 0.0)
     budget_gate(state, spent, note)
+
+
+def agent_launch_budget(state: dict, maximum: float | None) -> float | None:
+    """The existing launch cap, including the legacy CLI's minimum job remainder."""
+    ensure_budget(state, "启动选片 Agent")
+    remaining = budget_remaining(state)
+    if remaining is not None and remaining <= 0.05:
+        raise BudgetExceeded("任务预算已用完，无法再启动选片 Agent", reason_code="agent_budget")
+    if maximum is None:
+        return None if remaining is None else round(max(0.05, remaining * 0.8), 4)
+    if maximum <= 0:
+        raise ClipkitError("Agent 预算必须大于 0")
+    return maximum if remaining is None else round(min(maximum, remaining), 4)
+
+
+def workbench_agent_allowance(state: dict, *, default_limit: float | None = None) -> float | None:
+    """Use the same recorded policy to authorize a launch or offer 补齐."""
+    budget = state["budget"]
+    maximum = budget.get("agent_limit_usd", default_limit)
+    launch_cap = agent_launch_budget(state, maximum)
+    caps = [Decimal(str(launch_cap))] if launch_cap is not None else []
+    if budget.get("limit_usd") and not budget_approved(budget):
+        caps.append(Decimal(str(round(budget["limit_usd"] * 0.8, 6))) - Decimal(str(budget["spent_usd"])))
+    if maximum is not None:
+        # This cap is cumulative over all Workbench selections and corrections.
+        agent_spent = state["steps"].get("agent", {}).get("cost_usd", 0.0)
+        caps.append(Decimal(str(maximum)) - Decimal(str(agent_spent)))
+    if not caps:
+        return None
+    allowance = min(caps).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+    if allowance <= Decimal("0.01"):
+        raise BudgetExceeded("剩余预算不足以再启动选片", reason_code="agent_budget")
+    return float(allowance)

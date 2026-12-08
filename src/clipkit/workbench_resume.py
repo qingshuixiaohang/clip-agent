@@ -8,8 +8,8 @@ from pathlib import Path
 from .asr import TRANSCRIPT_PATH
 from .audio import AUDIO_DIR, AUDIO_PATH, MANIFEST_PATH as AUDIO_MANIFEST_PATH
 from .coarse import CANDIDATES_PATH
-from .errors import BudgetExceeded, ClipkitError
-from .jobio import budget_gate, fingerprint, read_json, recompute_budget
+from .errors import ClipkitError
+from .jobio import fingerprint, read_json, recompute_budget, workbench_agent_allowance
 from .media import managed_media_file
 from .workbench_batch import SELECTIONS_DIR, validate_selection
 from .workbench_history import source_url
@@ -41,11 +41,7 @@ class ResumeCheckpoint:
         return self.state["budget"]["spent_usd"]
 
     def ensure_budget(self) -> None:
-        budget_gate(self.state, self.spent_usd, "补齐")
-        agent_limit = self.state["budget"]["agent_limit_usd"]
-        agent_spent = self.state["steps"].get("agent", {}).get("cost_usd", 0.0)
-        if agent_limit is not None and agent_limit - agent_spent < 0.0101:
-            raise BudgetExceeded("剩余预算不足以再启动选片", reason_code="agent_budget")
+        workbench_agent_allowance(self.state)
 
 
 def file_stamp(path: Path, owner: Path) -> list[int]:

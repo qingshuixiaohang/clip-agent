@@ -3,10 +3,13 @@ import urllib.request
 from urllib.error import HTTPError, URLError
 
 
+TEMPORARY_HTTP_STATUSES = frozenset({408, 502, 503, 504})
+
+
 def temporary_service_failure(error: OSError) -> bool:
     # Deliberately exclude auth, quota, malformed responses, and arbitrary I/O errors.
     if isinstance(error, HTTPError):
-        return error.code in {408, 502, 503, 504}
+        return error.code in TEMPORARY_HTTP_STATUSES
     if isinstance(error, URLError):
         error = error.reason
     return isinstance(error, TimeoutError)

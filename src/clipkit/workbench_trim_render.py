@@ -7,6 +7,7 @@ from .audio import prepare_audio
 from .errors import ClipkitError
 from .jobio import load_job, load_state, read_json, write_json
 from .llm import JsonChatProvider
+from .paid_requests import PaidRequests
 from .render import render_clip
 from .subtitles import build_subtitles
 from .translation import GLOSSARY_PATH, PROMPT_VERSION, TRANSLATE_DIR, translate_range
@@ -19,7 +20,7 @@ class MissingSubtitles(ClipkitError):
 def render_trim(
     job_dir: Path, edit_dir: Path, *, source_ranges: tuple[tuple[float, float], ...],
     asr: AsrProvider, llm: JsonChatProvider,
-    asr_price: float, llm_prices: tuple[float, float],
+    asr_price: float, llm_prices: tuple[float, float], paid: PaidRequests,
 ) -> dict:
     # A split with both sides retained does not introduce a media splice.
     ranges: list[tuple[float, float]] = []
@@ -29,8 +30,8 @@ def render_trim(
         else:
             ranges.append((start, end))
 
-    transcripts = _trim_transcripts(job_dir, asr, asr_price, ranges)
-    translation = _subtitle_data(job_dir, llm, llm_prices, ranges, transcripts)
+    transcripts = _trim_transcripts(job_dir, asr, asr_price, ranges, paid=paid)
+    translation = _subtitle_data(job_dir, llm, llm_prices, ranges, transcripts, paid=paid)
 
     # Rendering and subtitle state are private to the export. Neither the AI
     # selection/production record nor any earlier result is an output target.
@@ -45,7 +46,7 @@ def render_trim(
 
 
 def _trim_transcripts(
-    job_dir: Path, asr: AsrProvider, price: float, ranges: list[tuple[float, float]],
+    job_dir: Path, asr: AsrProvider, price: float, ranges: list[tuple[float, float]], *, paid: PaidRequests,
 ) -> list[dict]:
     full = transcribe_job(job_dir, asr, price_per_hour_usd=price, cache_only=True)
     if full is not None:
@@ -80,7 +81,7 @@ def _trim_transcripts(
             if not audio["chunk_count"]:
                 transcripts.append({"duration_seconds": end, "segments": []})
                 continue
-            result = transcribe_job(job_dir, asr, price_per_hour_usd=price, artifact_dir=scope)
+            result = transcribe_job(job_dir, asr, price_per_hour_usd=price, artifact_dir=scope, paid=paid)
 
         # Keep each interval's model output separate: two overlapping cached
         # transcriptions can disagree on where the same utterance began.
@@ -96,7 +97,7 @@ def _trim_transcripts(
 
 def _subtitle_data(
     job_dir: Path, llm: JsonChatProvider, prices: tuple[float, float],
-    ranges: list[tuple[float, float]], transcripts: list[dict],
+    ranges: list[tuple[float, float]], transcripts: list[dict], *, paid: PaidRequests,
 ) -> dict:
     by_range = [
         [(row["start"], row["end"], row["text"].strip()) for row in transcript["segments"]
@@ -115,7 +116,7 @@ def _subtitle_data(
             translated = translate_range(
                 job_dir, llm, start=start, end=end, known_source_cues=known,
                 context_seconds=0, transcript=transcript,
-                price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1],
+                price_per_1m_input_usd=prices[0], price_per_1m_output_usd=prices[1], paid=paid,
             )
             data = read_json(job_dir / translated["artifact"])
             for row in data["lines"]:

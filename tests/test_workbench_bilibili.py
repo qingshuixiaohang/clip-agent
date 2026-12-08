@@ -699,6 +699,229 @@ def configure_agent_only_spend(monkeypatch, fake_asr, fake_llm):
     monkeypatch.delenv("CLIPKIT_ALLOW_OVER_80", raising=False)
 
 
+_FIVE_SCENE_SELECTOR = '''
+import json, subprocess, sys, time
+from pathlib import Path
+
+folder = Path(__file__).parent
+request = json.loads(Path("artifacts/workbench-selection-request.json").read_text(encoding="utf-8"))
+slot = len(request["delivered"])
+with (folder / "selector-slots").open("a") as log:
+    print(slot, file=log)
+
+def emit(payload):
+    print(json.dumps(payload), flush=True)
+
+usage = {"input_tokens": 10000, "output_tokens": 0}
+'''
+_RECORD_SCENE = '''
+core = 16 * slot + 6
+candidates = json.loads(Path("artifacts/candidates.json").read_text(encoding="utf-8"))["candidates"]
+candidate = next(c for c in candidates if c["start"] <= core < c["end"])["id"]
+subprocess.run([sys.executable, "-m", "clipkit", "select", ".", "--start", str(16 * slot + 1),
+                "--end", str(16 * slot + 13), "--title", f"Scene {slot + 1}", "--reason", "complete scene",
+                "--evidence", "synthetic speech", "--candidate", candidate, "--core", str(core)],
+               check=True, stdout=subprocess.DEVNULL, timeout=10)
+emit({"type": "assistant", "message": {"id": "completed-turn", "usage": usage}})
+emit({"type": "result", "subtype": "success", "result": "recorded", "usage": usage, "total_cost_usd": 9.99})
+'''
+
+
+def test_stop_cancels_the_running_selector_and_its_children_but_keeps_returned_usage(
+    tmp_path, monkeypatch, fake_asr, fake_llm,
+):
+    import sys
+    import time
+
+    from clipkit import bilibili
+    from test_agent import _fake_command
+    from test_workbench import resume
+    from test_workbench_stop import assert_three_deliveries_are_usable, stop
+
+    configure_agent_only_spend(monkeypatch, fake_asr, fake_llm)
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 80), duration=80)
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    # The child inherits the selector's pipes: a leaked child delays drain and
+    # records another paid turn when the test releases the barrier.
+    wait_child = """
+import sys, time
+from pathlib import Path
+folder = Path(sys.argv[1])
+(folder / "child-waiting").touch()
+while not (folder / "allow-later-turn").is_file():
+    time.sleep(0.02)
+(folder / "later-child-turn").touch()
+"""
+    fake_agent = _fake_command(tmp_path, _FIVE_SCENE_SELECTOR + f'''
+if slot == 3:
+    receipt = {{"type": "assistant", "message": {{"id": "first-turn", "usage": usage}}}}
+    emit(receipt)
+    emit(receipt)  # A multi-block message can repeat the same receipt.
+    child = subprocess.Popen([sys.executable, "-c", {wait_child!r}, str(folder)])
+    while not (folder / "allow-later-turn").is_file():
+        time.sleep(0.02)
+    (folder / "later-selector-turn").touch()
+    child.wait(timeout=5)
+    raise SystemExit(0)
+''' + _RECORD_SCENE)
+    # An unrelated process must not be terminated by Stop.
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as unrelated:
+        try:
+            with cli_running(monkeypatch, "--runs-dir", tmp_path / "runs", "--claude-command", fake_agent,
+                             "--timeout", 20) as port:
+                try:
+                    assert start(port, LINK, 5)[0] == 202
+                    deadline = time.monotonic() + 25
+                    while not (tmp_path / "child-waiting").is_file():
+                        assert time.monotonic() < deadline, current(port)
+                        time.sleep(0.02)
+                    live = current(port)
+                    assert live["status"] == "running" and live["delivered"] == 3 and live["spent_usd"] == 0.09
+                    status, _, body = stop(port, live["id"])
+                    assert status == 202 and json.loads(body)["run"]["reason_code"] == "manual_stop"
+                    deadline = time.monotonic() + 5
+                    while (final := current(port))["status"] == "running":
+                        assert time.monotonic() < deadline, "Stop did not settle the owned selector and child"
+                        time.sleep(0.02)
+                    assert unrelated.poll() is None
+                    assert final["status"] == "incomplete" and final["reason_code"] == "manual_stop"
+                    assert final["spent_usd"] == 0.12 and final["usage_incomplete"] is True, final
+                    assert "仍可能计费" in final["message"]
+                    assert final["clips"] == live["clips"] and resume(port, live["id"])[0] == 409
+                    assert_three_deliveries_are_usable(port, final, tmp_path)
+                finally:
+                    (tmp_path / "allow-later-turn").touch()
+        finally:
+            unrelated.kill()
+    assert not list(tmp_path.glob("later-*-turn"))
+    assert (tmp_path / "selector-slots").read_text().splitlines() == ["0", "1", "2", "3"]
+    assert [call["task"] for call in fake_llm.calls] == ["coarse", "glossary", *(["translate"] * 3)]
+
+
+@pytest.mark.parametrize("terminal", ["structured", "cli-error"], ids=["structured-and-safe", "terminal-cache-missing"])
+def test_configured_selector_504_allows_only_explicit_resume_with_safe_cache(
+    tmp_path, monkeypatch, fake_asr, fake_llm, terminal,
+):
+    from clipkit import bilibili
+    from test_agent import _fake_command
+    from test_workbench import resume
+    from test_workbench_stop import assert_three_deliveries_are_usable
+
+    configure_agent_only_spend(monkeypatch, fake_asr, fake_llm)
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 80), duration=80)
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    failure = ({"error": {"status_code": 504, "message": "private upstream diagnostic"}}
+               if terminal == "structured" else {"errors": ["API Error: 504 private upstream diagnostic"]})
+    fake_agent = _fake_command(tmp_path, _FIVE_SCENE_SELECTOR + f'''
+marker = folder / "selector-failed"
+if slot == 3 and not marker.is_file():
+    marker.touch()
+    aggregate = usage
+    if {terminal == 'cli-error'!r}:
+        # A failed CLI can return a zeroed aggregate after it has reported a paid turn.
+        emit({{"type": "assistant", "message": {{"id": "completed-turn", "usage": usage}}}})
+        aggregate = {{"input_tokens": 0, "output_tokens": 0}}
+    emit({{"type": "result", "subtype": "error_during_execution", "is_error": True,
+          "usage": aggregate, "total_cost_usd": 9.99, **{failure!r}}})
+    raise SystemExit(1)
+''' + _RECORD_SCENE)
+    runs = tmp_path / "runs"
+    with cli_running(monkeypatch, "--runs-dir", runs, "--claude-command", fake_agent,
+                     "--agent-max-budget-usd", 0.50) as port:
+        assert start(port, LINK, 5)[0] == 202
+        partial = finished(port)
+        assert partial["status"] == "incomplete" and partial["delivered"] == 3, partial
+        assert partial["spent_usd"] == 0.12, partial
+        assert partial["usage_incomplete"] == (terminal == "cli-error"), partial
+        assert partial["can_resume"] and partial["reason_code"] == "temporary_provider_failure", partial
+        assert "private upstream" not in json.dumps(partial) and "9.99" not in json.dumps(partial)
+        assert_three_deliveries_are_usable(port, partial, tmp_path)
+        assert current(port) == partial  # Reading the failure never starts another attempt.
+        launches = tmp_path / "selector-slots"
+        assert launches.read_text().splitlines() == ["0", "1", "2", "3"]
+        if terminal == "cli-error":
+            transcript, = (runs / partial["id"]).glob("jobs/*/artifacts/transcript.json")
+            transcript.write_text("{}")  # Cannot resume the same task with changed preparation.
+            unsafe = current(port)
+            assert not unsafe["can_resume"] and unsafe["reason_code"] == "resume_unavailable", unsafe
+            assert unsafe["clips"] == partial["clips"]
+            assert resume(port, partial["id"])[0] == 409
+            assert launches.read_text().splitlines() == ["0", "1", "2", "3"]
+            return
+
+        status, _, body = resume(port, partial["id"])
+        assert status == 202, body
+        complete = finished(port)
+        assert complete["status"] == "completed" and complete["id"] == partial["id"]
+        assert complete["count"] == complete["delivered"] == 5 and complete["spent_usd"] == 0.18
+        assert complete["source_id"] == partial["source_id"] and complete["clips"][:3] == partial["clips"]
+        for clip in complete["clips"][:3]:
+            assert request(port, "GET", clip["download_url"])[2] == (tmp_path / f"{clip['id']}.mp4").read_bytes()
+    assert launches.read_text().splitlines() == ["0", "1", "2", "3", "3", "4"]
+    assert len(fake_asr.calls) == 1 and len(transport.downloads) == 2
+    assert [call["task"] for call in fake_llm.calls] == ["coarse", "glossary", *(["translate"] * 5)]
+
+
+@pytest.mark.parametrize("failure,code,spent,unknown_usage", [
+    pytest.param('emit({"type": "result", "is_error": True, "error": {"status": 400}, '
+                 '"result": "API Error: 504 example", "usage": usage})', 1, 0.06, False, id="validation"),
+    pytest.param('print(\'{"type":"assistant","message":{"content":"API Error: 504\')', 1, 0.03, True,
+                 id="malformed-transcript"),
+    pytest.param('emit({"type": "result", "subtype": "success", "result": "API Error: 504 example", '
+                 '"usage": usage})', 0, 0.06, False, id="no-selection"),
+])
+def test_configured_permanent_failures_or_missing_selection_cannot_resume(
+    tmp_path, monkeypatch, fake_asr, fake_llm, failure, code, spent, unknown_usage,
+):
+    from clipkit import bilibili
+    from test_agent import _fake_command
+    from test_workbench import resume
+
+    configure_agent_only_spend(monkeypatch, fake_asr, fake_llm)
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 34), duration=34)
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    fake_agent = _fake_command(tmp_path, _FIVE_SCENE_SELECTOR + f"\nif slot == 1:\n    {failure}\n    raise SystemExit({code})\n"
+                               + _RECORD_SCENE)
+    with cli_running(monkeypatch, "--runs-dir", tmp_path / "runs", "--claude-command", fake_agent) as port:
+        assert start(port, LINK, 2)[0] == 202
+        partial = finished(port)
+        assert partial["status"] == "incomplete" and partial["delivered"] == 1
+        assert partial["spent_usd"] == spent and partial["usage_incomplete"] == unknown_usage
+        assert not partial["can_resume"] and partial["reason_code"] == "processing_error", partial
+        assert resume(port, partial["id"])[0] == 409
+    assert (tmp_path / "selector-slots").read_text().splitlines() == ["0", "1"]
+    assert [call["task"] for call in fake_llm.calls] == ["coarse", "glossary", "translate"]
+
+
+def test_resume_is_not_offered_when_only_half_a_cent_remains_before_approval(
+    tmp_path, monkeypatch, fake_asr, fake_llm,
+):
+    from clipkit import bilibili
+    from test_agent import _fake_command
+    from test_workbench import resume
+
+    configure_agent_only_spend(monkeypatch, fake_asr, fake_llm)
+    monkeypatch.setenv("CLIPKIT_LLM_PRICE_INPUT_PER_1M_USD", "1000")
+    fake_llm.usage_by_task = {task: {} for task in ("coarse", "glossary", "translate")}
+    fake_llm.fail_at, fake_llm.failure_status = 4, 504
+    fake_llm.failure_usage = {"prompt_tokens": 2335}  # $2.335 plus $0.060 of selector receipts.
+    transport = BilibiliTransport(synthesize_dash(tmp_path, 34), duration=34)
+    monkeypatch.setattr(bilibili, "_anonymous_get", transport)
+    fake_agent = _fake_command(tmp_path, _FIVE_SCENE_SELECTOR + _RECORD_SCENE)
+    with cli_running(monkeypatch, "--runs-dir", tmp_path / "runs", "--claude-command", fake_agent) as port:
+        assert start(port, LINK, 2)[0] == 202
+        partial = finished(port)
+        assert partial["status"] == "incomplete" and partial["delivered"] == 1
+        assert partial["spent_usd"] == 2.395
+        assert not partial["can_resume"] and partial["reason_code"] == "agent_budget", partial
+        monkeypatch.setenv("CLIPKIT_ALLOW_OVER_80", "1")  # Must not rewrite the recorded approval.
+        assert resume(port, partial["id"])[0] == 409
+        assert current(port) == partial
+        assert request(port, "HEAD", partial["clips"][0]["download_url"])[0] == 200
+    assert (tmp_path / "selector-slots").read_text().splitlines() == ["0", "1"]
+    assert len(fake_llm.calls) == 4
+
+
 @pytest.mark.parametrize("has_receipt,stop_in_flight,spent,reason", [
     pytest.param(True, False, 0.063, "processing_error", id="failed-with-receipt"),
     pytest.param(False, False, 0.022, "processing_error", id="failed-without-receipt"),
@@ -727,12 +950,16 @@ import json, sys, time
 from pathlib import Path
 request = json.loads(Path("artifacts/workbench-selection-request.json").read_text(encoding="utf-8"))
 if request["retry_reason"]:
+    if {stop_in_flight!r}:
+        # This receipt was flushed *before* Stop, not by a process allowed to keep working afterward.
+        print(json.dumps({failure!r}), flush=True)
     Path({str(entered)!r}).touch()
     deadline = time.monotonic() + 20
     while not Path({str(release)!r}).is_file():
         assert time.monotonic() < deadline, "test did not release Agent"
         time.sleep(0.02)
-    print(json.dumps({failure!r}))
+    if not {stop_in_flight!r}:
+        print(json.dumps({failure!r}))
     print("private-agent-stderr", file=sys.stderr)
     sys.exit(7)
 ''' + _BATCH_AGENT)

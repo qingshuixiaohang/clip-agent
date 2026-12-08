@@ -9,6 +9,7 @@ import wave
 
 import pytest
 
+from clipkit.llm import ChatProvider
 from clipkit.workbench import Workbench
 from clipkit.workbench_fixtures import FIXTURE_LINK, FixtureAsr, FixtureChat, FixtureSource, fixture_select
 from test_workbench import current, ffmpeg_available, finished, request, running, start
@@ -364,6 +365,56 @@ def test_manual_export_only_translates_missing_cues_and_respects_cumulative_budg
         assert denied["preview_url"] is None and denied["download_url"] is None
         assert export_range(port, source["id"], 4, 9.2)["status"] == "completed"
         assert len(sent) == 3
+
+
+def test_manual_split_bills_a_504_and_cannot_retry_past_unapproved_80_percent(
+    tmp_path, ffmpeg_available, fake_llm, run_cli, monkeypatch,
+):
+    monkeypatch.delenv("CLIPKIT_ALLOW_OVER_80", raising=False)
+    fake_llm.usage_by_task = {"glossary": {"prompt_tokens": 100}, "translate": {"prompt_tokens": 2200}}
+    fake_llm.fail_at = 3
+    fake_llm.failure_status = 504
+    fake_llm.failure_usage = {"prompt_tokens": 200}
+    chat = ChatProvider(f"http://127.0.0.1:{fake_llm.server_port}/v1", "fake-llm")
+    runs = tmp_path / "runs"
+    asr_calls = []
+
+    class ObservedAsr(FixtureAsr):
+        def transcribe(self, *args, **kwargs):
+            asr_calls.append("transcribe")
+            return super().transcribe(*args, **kwargs)
+
+    workbench = Workbench(runs, source=SplitSource(), asr=ObservedAsr(), llm=chat,
+                          select=lambda _: pytest.fail("unexpected select"), llm_price_per_1m_input_usd=1000)
+    with running(workbench) as port:
+        source = prepare_original(port)
+        original = request(port, "GET", source["preview_url"])[2]
+        prior = export_range(port, source["id"], 3, 6)
+        assert prior["status"] == "completed", prior
+        saved = request(port, "GET", prior["download_url"])[2]
+        job, = runs.glob("*/jobs/source-*")
+
+        def ledger():
+            return json.loads(run_cli("state", job).stdout)["budget"]["spent_usd"]
+
+        assert ledger() == 2.30
+
+        ranges = [{"start": 3, "end": 6}, {"start": 10, "end": 13}]
+        failed = export_ranges(port, source["id"], ranges)
+        assert failed["status"] == "failed" and failed["download_url"] is None
+        assert "injected llm failure" not in failed["message"]
+        assert ledger() == 2.50
+        blocked = export_ranges(port, source["id"], ranges)
+        assert blocked["status"] == "failed" and "80%" in blocked["message"]
+        assert ledger() == 2.50
+        assert [call["task"] for call in fake_llm.calls] == ["glossary", "translate", "translate"]
+        assert len(asr_calls) == 2
+
+        cached = export_range(port, source["id"], 3, 6)
+        assert cached["status"] == "completed", cached
+        assert len(fake_llm.calls) == 3 and len(asr_calls) == 2
+        assert request(port, "GET", prior["download_url"])[2] == saved
+        assert request(port, "GET", source["preview_url"])[2] == original
 
 
 def test_invalid_or_silent_ranges_cannot_publish_an_edit(tmp_path, ffmpeg_available):

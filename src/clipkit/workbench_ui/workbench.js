@@ -122,7 +122,7 @@ function isStopping(run) {
 
 function spendLabel(run) {
   const value = Number.isFinite(run?.spent_usd) ? dollars.format(run.spent_usd) : run ? "未记录" : "—";
-  return `已计花费：${value}`;
+  return `已计花费：${value}${run?.usage_incomplete ? "（选片用量未完整返回）" : ""}`;
 }
 
 function syncForm() {

@@ -7,14 +7,15 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
+from .agent_process import SelectorProcess
 from .asr import DEFAULT_ASR_WORKERS
 from .coarse import DEFAULT_COARSE_WORKERS
-from .errors import BudgetExceeded, ClipkitError, ProviderError
+from .errors import ClipkitError, ProviderError
 from .jobio import (
-    budget_approved,
+    agent_launch_budget,
     budget_remaining,
     ensure_budget,
     fingerprint,
@@ -24,9 +25,11 @@ from .jobio import (
     read_json,
     recompute_budget,
     save_state,
+    workbench_agent_allowance,
     write_json,
 )
 from .llm import ChatProvider
+from .net import TEMPORARY_HTTP_STATUSES
 from .paid_requests import PaidRequests
 from .prepare import prepare_job
 from .produce import produce_job
@@ -74,6 +77,10 @@ def run_agent(
         if agent_price_per_1m_output_usd is not None
         else llm_price_per_1m_output_usd
     )
+    allow_reported_cost = (
+        agent_price_per_1m_input_usd is None and agent_price_per_1m_output_usd is None
+        and agent_price_in == agent_price_out == 0.0
+    )
     prepared = prepare_job(
         video,
         jobs_dir,
@@ -91,7 +98,7 @@ def run_agent(
     job = load_job(job_dir)
     state = load_state(job_dir)
 
-    agent_budget = _agent_budget(state, max_budget_usd)
+    agent_budget = agent_launch_budget(state, max_budget_usd)
 
     prompt = _build_prompt(video, job_dir, project_root)
     child_env = _agent_env(job_dir, model)
@@ -101,6 +108,9 @@ def run_agent(
     produced = None
     error = None
     skipped = None
+    # The current invocation has its own Agent cap; the prepared video's
+    # ledger retains any charges already settled by earlier invocations.
+    prior_agent_cost = float(state["steps"].get("agent", {}).get("cost_usd") or 0.0)
     total_agent_cost = 0.0
     total_elapsed = 0.0
     first_started_at = None
@@ -157,7 +167,7 @@ def run_agent(
         attempt, error = _agent_attempt(
             command, prompt=prompt, job_dir=job_dir, cwd=project_root,
             child_env=child_env, timeout=timeout, budget=attempt_budget, index=attempt_index,
-            price_in=agent_price_in, price_out=agent_price_out,
+            price_in=agent_price_in, price_out=agent_price_out, allow_reported_cost=allow_reported_cost,
         )
         attempts.append(attempt)
         first_started_at = first_started_at or attempt["started_at"]
@@ -172,7 +182,7 @@ def run_agent(
             "started_at": first_started_at,
             "finished_at": None,
             "duration_seconds": total_elapsed,
-            "cost_usd": total_agent_cost,
+            "cost_usd": round(prior_agent_cost + total_agent_cost, 6),
             "error": None,
         }
         recompute_budget(state)
@@ -229,6 +239,7 @@ def run_agent(
     budget = float(state.get("budget", {}).get("spent_usd") or 0.0)
     total_cost = budget
     last_attempt = attempts[-1] if attempts else {}
+    usage_incomplete = any(item["usage_incomplete"] for item in attempts)
     record = {
         "schema_version": SCHEMA_VERSION,
         "ok": error is None and produced is not None and produced["ok"],
@@ -249,7 +260,7 @@ def run_agent(
             "exit_code": last_attempt.get("exit_code"),
             "session_id": last_attempt.get("session_id"),
             "result": last_attempt.get("result"),
-            "cost_usd": total_agent_cost,
+            "cost_usd": total_agent_cost, "usage_incomplete": usage_incomplete,
             "attempts": attempts,
             "stdout_tail": last_attempt.get("stdout_tail", ""),
             "stderr_tail": last_attempt.get("stderr_tail", ""),
@@ -272,7 +283,7 @@ def run_agent(
         "started_at": first_started_at,
         "finished_at": now(),
         "duration_seconds": total_elapsed,
-        "cost_usd": total_agent_cost,
+        "cost_usd": round(prior_agent_cost + total_agent_cost, 6),
         "error": error,
         "summary": {
             "ok": record["ok"],
@@ -300,7 +311,7 @@ def run_agent(
                 "model": model,
                 "session_id": last_attempt.get("session_id"),
                 "elapsed_seconds": total_elapsed,
-                "cost_usd": total_agent_cost,
+                "cost_usd": total_agent_cost, "usage_incomplete": usage_incomplete,
                 "attempts": len(attempts),
             },
             "cost_usd": total_cost,
@@ -318,7 +329,7 @@ def run_agent(
             "model": model,
             "session_id": last_attempt.get("session_id"),
             "elapsed_seconds": total_elapsed,
-            "cost_usd": total_agent_cost,
+            "cost_usd": total_agent_cost, "usage_incomplete": usage_incomplete,
             "attempts": len(attempts),
         },
         "cost_usd": total_cost,
@@ -342,7 +353,6 @@ def select_with_agent(
     state = load_state(job_dir)
     previous = state["steps"].get("agent", {}) if batch else {}
     spent = previous.get("cost_usd", 0.0)
-    maximum = state["budget"].get("agent_limit_usd", max_budget_usd)
 
     # These jobs include untrusted transcript/model text. Run from the job
     # directory, with only scoped file reads and the existing selection CLI.
@@ -350,7 +360,8 @@ def select_with_agent(
     command = _claude_command(
         claude_command, model, prompt,
         ["--restricted", "--tools", "Bash,Read", "--permission-mode", "dontAsk",
-         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence"],
+         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence", "--verbose"],
+        output_format="stream-json",
         allowed_tools=("Read", "Bash(clipkit state .)", "Bash(clipkit index . *)",
                        "Bash(clipkit frames . *)", "Bash(clipkit select . *)"),
     )
@@ -367,7 +378,7 @@ def select_with_agent(
     def admit_launch() -> Iterator[float | None]:
         state = load_state(job_dir)
         with paid.admission(state, "启动选片 Agent"):
-            allowance = _workbench_agent_budget(state, maximum, spent)
+            allowance = workbench_agent_allowance(state, default_limit=max_budget_usd)
             if allowance is not None:
                 command.extend(["--max-budget-usd", f"{allowance:.4f}"])
             yield allowance
@@ -375,7 +386,7 @@ def select_with_agent(
     attempt, error = _agent_attempt(
         command, prompt=prompt, job_dir=job_dir, cwd=job_dir, child_env=child_env,
         timeout=timeout, budget=None, index=len(attempts), price_in=price_in, price_out=price_out,
-        admission=admit_launch, allow_reported_cost=False,
+        admission=admit_launch, paid=paid, allow_reported_cost=False,
     )
     attempts.append(attempt)
     state = load_state(job_dir)
@@ -396,14 +407,14 @@ def select_with_agent(
         "finished_at": now(),
         "duration_seconds": round(previous.get("duration_seconds", 0.0) + attempt["elapsed_seconds"], 1),
         "cost_usd": round(spent + attempt["cost_usd"], 6),
+        "usage_incomplete": previous.get("usage_incomplete", False) or attempt["usage_incomplete"],
         "error": error,
     }
     recompute_budget(state)
     save_state(job_dir, state)
     if error is not None:
-        if attempt["timed_out"]:
-            _workbench_agent_budget(state, maximum, state["steps"]["agent"]["cost_usd"])
-        raise ProviderError("Agent 没有完成选片，请查看本机任务日志", temporary=attempt["timed_out"])
+        temporary = attempt["timed_out"] or attempt["temporary_transport"]
+        raise ProviderError("Agent 没有完成选片，请查看本机任务日志", temporary=temporary)
 
 
 def _live_batch_selection_error(job_dir: Path, step: dict) -> str | None:
@@ -449,36 +460,6 @@ def _build_workbench_prompt(batch: bool) -> str:
 5. 不要运行生产步骤，记录后直接结束。"""
 
 
-def _workbench_agent_budget(state: dict, maximum: float | None, agent_spent: float) -> float | None:
-    allowance = _agent_budget(state, maximum)
-    budget = state["budget"]
-    if budget.get("limit_usd") and not budget_approved(budget):
-        before_approval = round(budget["limit_usd"] * 0.8, 6) - budget["spent_usd"]
-        allowance = min(allowance, before_approval) if allowance is not None else before_approval
-    if maximum is not None:
-        # The job budget already includes prior attempts. The separate Agent
-        # cap also applies cumulatively across all selections and corrections.
-        agent_left = maximum - agent_spent
-        allowance = min(allowance, agent_left) if allowance is not None else agent_left
-    if allowance is not None:
-        allowance = math.floor(allowance * 10_000) / 10_000
-        if allowance <= 0.01:
-            raise BudgetExceeded("剩余预算不足以再启动选片", reason_code="agent_budget")
-    return allowance
-
-
-def _agent_budget(state: dict, maximum: float | None) -> float | None:
-    ensure_budget(state, "启动选片 Agent")
-    remaining = budget_remaining(state)
-    if remaining is not None and remaining <= 0.05:
-        raise BudgetExceeded("任务预算已用完，无法再启动选片 Agent", reason_code="agent_budget")
-    if maximum is None:
-        return None if remaining is None else round(max(0.05, remaining * 0.8), 4)
-    if maximum <= 0:
-        raise ClipkitError("Agent 预算必须大于 0")
-    return maximum if remaining is None else round(min(maximum, remaining), 4)
-
-
 def _agent_env(job_dir: Path, model: str) -> dict[str, str]:
     env = os.environ.copy()
     env["CLIPKIT_JOB_DIR"] = str(job_dir)
@@ -493,34 +474,52 @@ def _agent_attempt(
     child_env: dict[str, str], timeout: float, budget: float | None, index: int,
     price_in: float, price_out: float,
     admission: Callable[[], AbstractContextManager[float | None]] | None = None,
+    paid: PaidRequests | None = None,
     allow_reported_cost: bool = True,
 ) -> tuple[dict, str | None]:
     started_at = now()
     started = time.perf_counter()
     stdout, stderr, returncode, timed_out, error = "", "", None, False, None
+    launched = False
     try:
-        guard = admission() if admission is not None else nullcontext(budget)
-        with guard as budget:
-            process = subprocess.Popen(
-                command, cwd=str(cwd), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", errors="replace",
-            )
-        # Release the run lock as soon as the process has started. It may
-        # finish and report usage even after the user requests Stop.
-        with process:
+        with ExitStack() as resources:
+            owner = None
+            if paid is not None:
+                # Close the owner before unregistering it, so Stop never misses a live child.
+                resources.callback(paid.clear_selector)
+                owner = resources.enter_context(SelectorProcess())
+            guard = admission() if admission is not None else nullcontext(budget)
+            with guard as budget:
+                launch = owner.launch if owner else subprocess.Popen
+                process = launch(
+                    command, cwd=str(cwd), env=child_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, encoding="utf-8", errors="replace",
+                )
+                if owner:
+                    paid.track_selector(owner.cancel)
+                else:
+                    resources.enter_context(process)
+                launched = True
+            # Stop can signal the owned subtree while we wait/drain, but cannot
+            # overtake launch and registration. Legacy CLI keeps its old timeout path.
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired as exc:
-                process.kill()
-                if os.name == "nt":
+                if owner:
+                    owner.cancel()
                     exc.stdout, exc.stderr = process.communicate()
                 else:
-                    process.wait()
+                    process.kill()
+                    if os.name == "nt":
+                        exc.stdout, exc.stderr = process.communicate()
+                    else:
+                        process.wait()
                 raise
             except BaseException:
-                process.kill()
+                if not owner:
+                    process.kill()
                 raise
-        returncode = process.returncode
+            returncode = process.returncode
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         stdout, stderr = _decode_timeout(exc.stdout), _decode_timeout(exc.stderr)
@@ -538,12 +537,15 @@ def _agent_attempt(
             error += f"：{stderr.strip()[-1000:]}"
     if error is None and info.get("is_error"):
         error = "Claude Code 报告执行失败：" + str(info.get("result") or "")[:500]
+    http_status = _terminal_http_status(info["terminal"], stderr, returncode) if error else None
     return {
         "index": index + 1, "command": command, "max_budget_usd": budget,
         "prompt": prompt, "started_at": started_at, "elapsed_seconds": round(time.perf_counter() - started, 1),
         "timed_out": timed_out, "exit_code": returncode, "session_id": info.get("session_id"),
+        "temporary_transport": http_status in TEMPORARY_HTTP_STATUSES,
         "result": info.get("result"), "cost_usd": float(info.get("cost_usd") or 0.0),
         "reported_cost_usd": info.get("reported_cost_usd"),
+        "usage_incomplete": launched and not allow_reported_cost and not info.get("has_usage", False),
         "stdout_tail": stdout[-4000:], "stderr_tail": stderr[-4000:], "logs": logs,
     }, error
 
@@ -630,6 +632,7 @@ def _claude_command(
     max_budget_usd: float | None = None,
     *,
     allowed_tools: tuple[str, ...] = ("Bash,Read,Skill,Glob,Grep",),
+    output_format: str = "json",
 ) -> list[str]:
     parts = shlex.split(claude_command, posix=True)
     if not parts:
@@ -642,7 +645,7 @@ def _claude_command(
         "--model",
         model,
         "--output-format",
-        "json",
+        output_format,
         "--allowedTools",
         *allowed_tools,
     ]
@@ -695,61 +698,107 @@ def _exe_from_windows_shim(shim: str) -> str | None:
 def _parse_claude_output(
     stdout: str, *, price_in: float = 0.0, price_out: float = 0.0, allow_reported_cost: bool = True,
 ) -> dict:
-    text = (stdout or "").strip()
-    if not text:
-        return {"result": "", "cost_usd": 0.0, "reported_cost_usd": 0.0}
+    text = stdout.strip()
+    single = _json_object(text)
+    payload = single if single and single.get("type") is None else None
+    receipts = {}
+    for event in ([single] if single is not None else map(_json_object, text.splitlines())):
+        if not event:
+            continue  # In particular, a cancelled process may leave half a line.
+        if event.get("type") == "result":
+            payload = event
+        elif event.get("type") == "assistant":
+            message = event.get("message")
+            if not isinstance(message, dict) or not isinstance(message.get("id"), str):
+                continue
+            cost = _usage_cost(message.get("usage"), price_in, price_out)
+            if cost is not None:
+                receipts[message["id"]] = cost
+
+    terminal = payload or {}
     try:
-        payload = json.loads(text)
-    except json.JSONDecodeError:
-        return {
-            "result": text[-4000:],
-            "cost_usd": 0.0,
-            "reported_cost_usd": 0.0,
-        }
-    if not isinstance(payload, dict):
-        return {
-            "result": text[-4000:],
-            "cost_usd": 0.0,
-            "reported_cost_usd": 0.0,
-        }
-    try:
-        reported = float(payload.get("total_cost_usd") or 0.0)
+        reported = float(terminal.get("total_cost_usd") or 0.0)
     except (TypeError, ValueError, OverflowError):
         reported = 0.0
-    # The CLI's estimate can use a different rate from the configured proxy.
-    # Keep the legacy single-clip fallback, but never book it as Workbench spend.
-    cost = _usage_cost(payload.get("usage"), price_in, price_out)
-    if cost is None:
-        cost = reported if allow_reported_cost else 0.0
+    if not math.isfinite(reported) or reported < 0:
+        reported = 0.0
+    # A terminal total covers all turns; never stack it with earlier receipts.
+    # On an interrupted stream it can be missing or smaller than known usage.
+    known_cost = round(sum(receipts.values()), 6)
+    cost = _usage_cost(terminal.get("usage"), price_in, price_out)
+    if cost is not None and round(cost, 6) < known_cost:
+        cost = None
+    if allow_reported_cost and price_in == price_out == 0.0:
+        billed = reported  # Only the unpriced legacy CLI may book the estimate.
+    else:
+        billed = known_cost if cost is None else cost
     return {
-        "result": payload.get("result") or "",
-        "session_id": payload.get("session_id"),
-        "cost_usd": cost,
+        "result": terminal.get("result", "") if payload is not None else text[-4000:],
+        "session_id": terminal.get("session_id"),
+        "cost_usd": round(billed, 6),
+        "has_usage": cost is not None,
         "reported_cost_usd": reported,
-        "is_error": bool(payload.get("is_error")),
+        "is_error": terminal.get("is_error") is True or terminal.get("subtype") == "error_during_execution",
+        "terminal": terminal,
     }
+
+
+# A diagnostic has to be a CLI error record (or the final stderr diagnostic),
+# not a mention of a status in assistant, tool, or recording content.
+_HTTP_DIAGNOSTIC = re.compile(r"(?:API Error:\s*|HTTP(?: Error)?\s+)([1-5][0-9]{2})(?=\s|:|$)")
+
+
+def _terminal_http_status(terminal: dict, stderr: str, returncode: int | None) -> int | None:
+    def diagnostic(value: object) -> int | None:
+        if isinstance(value, str) and (match := _HTTP_DIAGNOSTIC.match(value.strip())):
+            return int(match[1])
+        return None
+
+    if terminal.get("is_error") is True or terminal.get("subtype") == "error_during_execution":
+        for payload in (terminal.get("error"), terminal):
+            if not isinstance(payload, dict):
+                continue
+            for key in ("status_code", "status", "http_status"):
+                status = payload.get(key)
+                if type(status) is int and 400 <= status <= 599:
+                    return status
+        errors = terminal.get("errors")
+        if isinstance(errors, list):
+            for error in reversed(errors):
+                if status := diagnostic(error):
+                    return status
+        return diagnostic(terminal.get("result"))
+    if not terminal and returncode not in (None, 0):
+        lines = stderr.rstrip().splitlines()
+        if lines:
+            return diagnostic(lines[-1])
+    return None
+
+
+def _json_object(text: str) -> dict | None:
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 def _usage_cost(usage, price_in: float, price_out: float) -> float | None:
     if not isinstance(usage, dict):
         return None
-    if price_in <= 0 and price_out <= 0:
+    counts = [usage.get(key) for key in (
+        "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
+    )]
+    if not any(count is not None for count in counts) or any(
+        count is not None and (type(count) is not int or count < 0) for count in counts
+    ):
         return None
+    tokens_in, cache_created, cache_read, tokens_out = (count or 0 for count in counts)
     try:
-        tokens_in, cache_created, cache_read, tokens_out = (
-            int(usage.get(key) or 0) for key in (
-                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
-            )
-        )
-        if min(tokens_in, cache_created, cache_read, tokens_out) < 0:
-            return None
-        total_in = tokens_in + cache_created + cache_read
-        if total_in == 0 and tokens_out == 0:
-            return None
-        cost = total_in * price_in / 1_000_000 + tokens_out * price_out / 1_000_000
-    except (TypeError, ValueError, OverflowError):
+        cost = ((tokens_in + cache_created + cache_read) * price_in + tokens_out * price_out) / 1_000_000
+    except OverflowError:
         return None
-    return round(cost, 6) if math.isfinite(cost) else None
+    return cost if math.isfinite(cost) and cost >= 0 else None
 
 
 def _decode_timeout(value) -> str:

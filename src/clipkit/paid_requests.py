@@ -15,12 +15,26 @@ class PaidRequests:
         lock: AbstractContextManager,
         *,
         admit_work: Callable[[], None],
-        on_spend: Callable[[float], None],
+        on_spend: Callable[[float, bool], None],
     ):
         self._lock = lock
         self._admit_work = admit_work
         self._on_spend = on_spend
         self._blocked: tuple[str, str] | None = None
+        self._cancel_selector: Callable[[], None] | None = None
+
+    def track_selector(self, cancel: Callable[[], None]) -> None:
+        # Called inside admission(), before Stop can acquire the same lock.
+        self._cancel_selector = cancel
+
+    def clear_selector(self) -> None:
+        with self._lock:
+            self._cancel_selector = None
+
+    def cancel_selector(self) -> None:
+        # Stop holds the admission lock. The callback only signals, never waits.
+        if self._cancel_selector is not None:
+            self._cancel_selector()
 
     def admit(self, state: dict, note: str, *, estimated_usd: float = 0.0) -> None:
         with self.admission(state, note, estimated_usd=estimated_usd):
@@ -51,7 +65,8 @@ class PaidRequests:
     def observe_spend(self, state: dict) -> None:
         # Selection runs out of process and records its usage in the prepared job.
         with self._lock:
-            self._on_spend(state["budget"]["spent_usd"])
+            incomplete = state["steps"].get("agent", {}).get("usage_incomplete", False)
+            self._on_spend(state["budget"]["spent_usd"], incomplete)
 
     def bill(self, job_dir: Path, state: dict, step_id: str, cost: float) -> None:
         # Success, failure, and a concurrent stop do not undo an admitted charge.
@@ -66,4 +81,4 @@ class PaidRequests:
             try:
                 save_state(job_dir, state)
             finally:
-                self._on_spend(state["budget"]["spent_usd"])
+                self._on_spend(state["budget"]["spent_usd"], False)

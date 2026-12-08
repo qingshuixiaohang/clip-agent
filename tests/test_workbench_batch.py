@@ -132,6 +132,30 @@ def test_a_new_edit_of_the_same_core_is_not_counted_and_words_outweigh_length(tm
         assert run["clips"][1]["source_range"] == {"start": 28, "end": 121.2}
 
 
+def test_separate_validated_cores_may_share_context_but_a_boundary_tweak_does_not_count(tmp_path):
+    scenes = [(2, 10, "朝日"), (91, 99, "星空")]
+    # Changing the core to an edge of a nearly identical edit still cannot count twice.
+    choices = iter([(0, 70, 5, "朝日"), (6, 76, 75, "朝日的另一个版本"), (30, 100, 95, "星空")])
+
+    def select(job_dir):
+        start, end, core, title = next(choices)
+        ranked = read_json(job_dir / CANDIDATES_PATH)["candidates"]
+        candidate = next(window["id"] for window in ranked if window["start"] <= core < window["end"])
+        select_moment(job_dir, start=start, end=end, title=title, reason="有完整情节",
+                      evidence=["朝日" if core < 10 else "星空"], candidate_id=candidate, core_seconds=core)
+
+    app = Workbench(tmp_path / "runs", source=Recording(100), asr=Transcript(scenes),
+                    llm=RankedChat(), select=select)
+    with running(app) as port:
+        assert start(port, FIXTURE_LINK, 2)[0] == 202
+        run = finished(port)
+        assert run["status"] == "completed", run
+        assert [clip["title"] for clip in run["clips"]] == ["朝日", "星空"]
+        assert [clip["source_range"] for clip in run["clips"]] == [
+            {"start": 0, "end": 70}, {"start": 30, "end": 100},
+        ]
+
+
 def test_first_verified_clip_is_playable_and_downloadable_while_the_second_is_processing(tmp_path):
     scenes = [(2, 14, "山道"), (17, 29, "狐")]
     choices = iter(scenes)

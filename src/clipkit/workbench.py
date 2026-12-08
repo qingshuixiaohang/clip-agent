@@ -13,7 +13,9 @@ from .asr import DEFAULT_ASR_WORKERS, TRANSCRIPT_PATH, AsrProvider, transcribe_j
 from .audio import prepare_audio
 from .coarse import CANDIDATES_PATH, coarse_job
 from .errors import BudgetExceeded, ClipkitError, ProviderError, WorkStopped
-from .jobio import budget_approved, fingerprint, load_job, load_state, read_json, save_state, write_json
+from .jobio import (
+    budget_approved, fingerprint, load_job, load_state, read_json, save_state, workbench_agent_allowance, write_json,
+)
 from .jobs import run_job
 from .llm import JsonChatProvider
 from .media import managed_media_file as _managed_file
@@ -30,7 +32,7 @@ STAGES = (
     "translate", "subtitles", "render", "check",
 )
 LOGGER = logging.getLogger(__name__)
-_MANUAL_STOP = "手动停止。已发出的请求和已启动的选片 Agent 仍可能计费；已交付的成片已保留。"
+_MANUAL_STOP = "手动停止。已发出的请求仍可能计费；已计花费只包含已返回的用量。已交付的成片已保留。"
 
 
 @dataclass(frozen=True)
@@ -105,8 +107,10 @@ class _Run:
     message: str | None = None
     reason_code: str | None = None
     spent_usd: float = 0.0
+    usage_incomplete: bool = False
     source_ready: bool = False
     failed_stage: str | None = None
+    paid: PaidRequests | None = None
 
     def admit_work(self) -> None:
         if self.reason_code == "manual_stop":
@@ -135,6 +139,7 @@ class _Run:
             "message": self.message,
             "reason_code": self.reason_code,
             "spent_usd": self.spent_usd,
+            "usage_incomplete": self.usage_incomplete,
         }
 
 
@@ -283,6 +288,7 @@ class Workbench:
                 checkpoint.manifest["preparation"]["budget"]["over_80_approved"],
                 source_id=saved["source_id"], source_ready=True,
                 started=["source", *checkpoint.prepared_stages], clips=saved["clips"], spent_usd=checkpoint.spent_usd,
+                usage_incomplete=saved.get("usage_incomplete", False),
             )
             return self._submit(run, resume=True)
 
@@ -306,7 +312,9 @@ class Workbench:
                 raise BusyRun("此任务已不在处理，未停止其他任务。")
             if run.reason_code != "manual_stop":
                 run.reason_code = "manual_stop"
-                run.message = "正在停止；已发出的请求和已启动的选片 Agent 仍可能计费，返回用量后会更新已计花费。"
+                run.message = "正在停止；已发出的请求仍可能计费，只计入返回的用量。"
+                if run.paid is not None:
+                    run.paid.cancel_selector()
                 try:
                     self._history.record(run.snapshot())
                 except OSError as exc:
@@ -359,13 +367,16 @@ class Workbench:
                 run.started.append(stage)
                 self._history.record(run.snapshot())
 
-        def publish_spend(spent_usd: float) -> None:
+        def publish_spend(spent_usd: float, usage_incomplete: bool = False) -> None:
             # PaidRequests calls this under the same lock as stop and snapshots.
-            if run.spent_usd != spent_usd:
+            if run.spent_usd != spent_usd or (usage_incomplete and not run.usage_incomplete):
                 run.spent_usd = spent_usd
+                run.usage_incomplete |= usage_incomplete
                 self._history.record(run.snapshot())
 
         paid = PaidRequests(self._lock, admit_work=run.admit_work, on_spend=publish_spend)
+        with self._lock:
+            run.paid = paid
         run_dir = self.runs_dir / run.id
         journal = run_dir / "run.json"
         previous_deliveries = ()
@@ -457,7 +468,9 @@ class Workbench:
                 # A concurrent request can exhaust the budget while a different
                 # provider request is failing temporarily. The closed gate wins.
                 try:
-                    paid.admit(load_state(job_dir), "补齐")
+                    state = load_state(job_dir)
+                    with paid.admission(state, "补齐"):
+                        workbench_agent_allowance(state)
                 except BudgetExceeded as budget_error:
                     self._fail(run, _budget_message(budget_error, run.spent_usd), reason_code=budget_error.reason_code)
                 except WorkStopped:
