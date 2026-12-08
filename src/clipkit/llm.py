@@ -1,14 +1,19 @@
 import json
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from pathlib import Path
 from typing import Protocol
 
 from .errors import ClipkitError
 from .net import opener_for
+from .paid_requests import PaidRequests
 
 
 class LlmError(ClipkitError):
-    pass
+    def __init__(self, message: str, *, usage: dict | None = None):
+        super().__init__(message)
+        self.usage = usage or {}
 
 
 class JsonChatProvider(Protocol):
@@ -36,7 +41,9 @@ class ChatProvider:
         self.api_key = api_key
         self.timeout = timeout
 
-    def complete_json(self, system: str, user: str) -> tuple[dict, dict]:
+    def complete_json(
+        self, system: str, user: str, *, before_submit: Callable[[], None] | None = None,
+    ) -> tuple[dict, dict]:
         request_body = {
             "model": self.model,
             "messages": [
@@ -55,10 +62,11 @@ class ChatProvider:
         if self.api_key:
             request.add_header("Authorization", f"Bearer {self.api_key}")
 
+        opener = opener_for(request.full_url)
         try:
-            with opener_for(request.full_url).open(
-                request, timeout=self.timeout
-            ) as response:
+            if before_submit:
+                before_submit()
+            with opener.open(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
@@ -73,17 +81,47 @@ class ChatProvider:
         except json.JSONDecodeError as exc:
             raise LlmError(f"聊天模型接口返回的不是合法 JSON：{exc}") from exc
 
-        choices = payload.get("choices")
-        if not isinstance(choices, list) or not choices:
-            raise LlmError("聊天模型响应缺少 choices")
-        message = choices[0].get("message") or {}
-        content = message.get("content")
-        if not isinstance(content, str):
-            raise LlmError("聊天模型响应缺少文本内容")
-
-        parsed = _parse_json_content(content)
+        if not isinstance(payload, dict):
+            raise LlmError("聊天模型响应不是对象")
         usage = payload.get("usage") or {}
-        return parsed, usage
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise LlmError("聊天模型响应缺少 choices", usage=usage)
+        message = choices[0].get("message") or {}
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise LlmError("聊天模型响应缺少文本内容", usage=usage)
+
+        try:
+            return _parse_json_content(content), usage
+        except LlmError as exc:
+            raise LlmError(str(exc), usage=usage) from exc
+
+
+def billed_chat(
+    provider: JsonChatProvider, paid: PaidRequests, job_dir: Path, state: dict, step: str,
+    note: str, price_in: float, price_out: float,
+) -> Callable[[str, str], tuple[dict, dict]]:
+    def admit() -> None:
+        paid.admit(state, note)
+
+    def bill(usage: dict) -> None:
+        paid.bill(job_dir, state, step, cost_from_usage(usage, price_in, price_out))
+
+    def request(system: str, user: str) -> tuple[dict, dict]:
+        try:
+            if isinstance(provider, ChatProvider):
+                raw, usage = provider.complete_json(system, user, before_submit=admit)
+            else:
+                admit()
+                raw, usage = provider.complete_json(system, user)
+        except LlmError as exc:
+            bill(exc.usage)
+            raise
+        bill(usage)
+        return raw, usage
+
+    return request
 
 
 def cost_from_usage(

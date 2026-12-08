@@ -7,6 +7,7 @@ from .coarse import DEFAULT_COARSE_WORKERS, coarse_job
 from .errors import ClipkitError
 from .jobs import run_job
 from .llm import JsonChatProvider
+from .paid_requests import PaidRequests
 
 
 def prepare_job(
@@ -24,6 +25,7 @@ def prepare_job(
     coarse: bool = True,
     coarse_top: int | None = 15,
     on_stage: Callable[[str], None] | None = None,
+    paid: PaidRequests | None = None,
 ) -> dict:
     """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
     if on_stage:
@@ -44,6 +46,7 @@ def prepare_job(
         language=language,
         price_per_hour_usd=asr_price_per_hour_usd,
         workers=asr_workers,
+        paid=paid,
     )
     coarse_result = None
     if coarse and llm_provider is not None:
@@ -56,6 +59,7 @@ def prepare_job(
             price_per_1m_input_usd=llm_price_per_1m_input_usd,
             price_per_1m_output_usd=llm_price_per_1m_output_usd,
             workers=coarse_workers,
+            paid=paid,
         )
     return {
         "ok": True,

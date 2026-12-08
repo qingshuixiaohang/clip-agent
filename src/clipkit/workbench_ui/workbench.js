@@ -6,6 +6,10 @@ const player = $("player");
 const link = $("link");
 const count = $("count");
 const start = $("start");
+const stopRun = $("stop-run");
+const dollars = new Intl.NumberFormat("en-US", {
+  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
+});
 const fillFixture = $("fill-fixture");
 const labels = {
   source: "准备录播", probe: "读取媒体信息", audio: "抽取音频", transcribe: "日语转写",
@@ -86,9 +90,24 @@ function renderClips(clips) {
   previewClip(clips.find((clip) => clip.id === clipId) ?? clips[0]);
 }
 
+function isActive(run) {
+  return run?.status === "queued" || run?.status === "running";
+}
+
+function isStopping(run) {
+  return isActive(run) && run.reason_code === "manual_stop";
+}
+
+function spendLabel(run) {
+  const value = Number.isFinite(run?.spent_usd) ? dollars.format(run.spent_usd) : run ? "未记录" : "—";
+  return `已计花费：${value}`;
+}
+
 function syncForm() {
-  const active = current && (current.status === "queued" || current.status === "running");
+  const active = isActive(current);
   const locked = submitting || active;
+  stopRun.hidden = !active;
+  stopRun.disabled = !active || !connectionReady || submitting || isStopping(current);
   link.disabled = count.disabled = locked;
   fillFixture.disabled = locked || !fixtureLink;
   start.disabled = locked || !connectionReady;
@@ -111,8 +130,9 @@ function render(run) {
   }
   current = run;
   const stage = run?.stages.find((item) => item.status === "running");
-  $("run-status").textContent = stage ? labels[stage.id] : (statusLabel(run) || "就绪");
+  $("run-status").textContent = isStopping(run) || !stage ? (statusLabel(run) || "就绪") : labels[stage.id];
   $("run-status").dataset.status = run?.status || "idle";
+  $("run-spend").textContent = spendLabel(run);
   const byId = new Map(run?.stages.map(({id, status}) => [id, status]));
   for (const [id, {row, status}] of stageItems) {
     row.dataset.status = byId.get(id) || "pending";
@@ -123,6 +143,7 @@ function render(run) {
 }
 
 function statusLabel(run) {
+  if (isStopping(run)) return `正在停止 · ${run.delivered}/${run.count}`;
   return run?.status === "incomplete"
     ? `未完成 · ${run.delivered}/${run.count}`
     : runStatus[run?.status];
@@ -133,7 +154,7 @@ function renderResults(run, historical = false) {
   const stage = run?.stages.find((item) => item.status === "running");
   $("results-heading").textContent = historical ? "历史成片" : "成片";
   $("result-context").hidden = !historical;
-  $("result-context").textContent = historical ? `任务 ${run.id.slice(0, 8)} · ${statusLabel(run)}` : "";
+  $("result-context").textContent = historical ? `任务 ${run.id.slice(0, 8)} · ${statusLabel(run)} · ${spendLabel(run)}` : "";
   $("delivery-count").textContent = `${run?.delivered ?? 0} / ${run?.count ?? count.defaultValue}`;
   $("preview-hint").textContent = stage ? labels[stage.id] : (statusLabel(run) || "等待成片");
   $("result-message").hidden = !run?.message && clips.length > 0;
@@ -189,6 +210,31 @@ form.addEventListener("submit", async (event) => {
     }
   } catch {
     showError("未收到提交结果，正在刷新本机任务状态。");
+  } finally {
+    submitting = false;
+    syncForm();
+  }
+});
+stopRun.addEventListener("click", async () => {
+  if (stopRun.disabled) return;
+  const id = current.id;
+  requestVersion += 1;
+  submitting = true;
+  showError(null);
+  syncForm();
+  try {
+    const response = await fetch(`/api/runs/${id}/stop`, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+    });
+    const data = await response.json();
+    if (response.ok) {
+      render(data.run);
+      runHistory.followLatest();
+    } else {
+      showError(data.error);
+    }
+  } catch {
+    showError("未收到停止结果，正在刷新本机任务状态。");
   } finally {
     submitting = false;
     syncForm();

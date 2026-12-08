@@ -11,9 +11,10 @@ from uuid import uuid4
 
 from .asr import TRANSCRIPT_PATH, AsrProvider
 from .coarse import CANDIDATES_PATH
-from .errors import BudgetExceeded, ClipkitError
+from .errors import BudgetExceeded, ClipkitError, WorkStopped
 from .jobio import load_job, read_json, write_json
 from .llm import JsonChatProvider
+from .paid_requests import PaidRequests
 from .prepare import prepare_job
 from .workbench_batch import BatchIncomplete, produce_batch
 from .workbench_history import ACTIVE, RunHistory, clip_urls
@@ -23,6 +24,7 @@ STAGES = (
     "translate", "subtitles", "render", "check",
 )
 LOGGER = logging.getLogger(__name__)
+_MANUAL_STOP = "手动停止。已发出的请求仍可能计费；已交付的成片已保留。"
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,10 @@ class InvalidRun(ValueError):
 
 
 class BusyRun(ValueError):
+    pass
+
+
+class MissingRun(ValueError):
     pass
 
 
@@ -89,13 +95,21 @@ class _Run:
     started: list[str] = field(default_factory=list)
     clips: list[_Clip] = field(default_factory=list)
     message: str | None = None
+    reason_code: str | None = None
+    spent_usd: float = 0.0
     failed_stage: str | None = None
+
+    def admit_work(self) -> None:
+        if self.reason_code == "manual_stop":
+            raise WorkStopped(_MANUAL_STOP)
 
     def snapshot(self) -> dict:
         def stage_status(stage: str) -> str:
             if stage not in self.started:
                 return "pending"
             if stage == self.failed_stage:
+                if self.reason_code in {"manual_stop", "budget_limit", "budget_approval", "budget_estimate", "agent_budget"}:
+                    return "interrupted"
                 return "failed"
             if stage == self.started[-1] and self.status == "running":
                 return "running"
@@ -112,6 +126,8 @@ class _Run:
             "stages": [{"id": stage, "status": stage_status(stage)} for stage in STAGES],
             "clips": clips,
             "message": self.message,
+            "reason_code": self.reason_code,
+            "spent_usd": self.spent_usd,
         }
 
 
@@ -184,6 +200,23 @@ class Workbench:
             self._worker.submit(self._process, run)
             return run.snapshot()
 
+    def stop(self, run_id: str) -> dict:
+        with self._lock:
+            run = self._current
+            if run is None or run.id != run_id or run.status not in ACTIVE:
+                if self._history.get(run_id) is None:
+                    raise MissingRun("找不到此任务。")
+                raise BusyRun("此任务已不在处理，未停止其他任务。")
+            if run.reason_code != "manual_stop":
+                run.reason_code = "manual_stop"
+                run.message = "正在停止；已发出的请求仍可能计费，待返回后更新已计花费。"
+                try:
+                    self._history.record(run.snapshot())
+                except OSError as exc:
+                    LOGGER.exception("无法保存剪辑台停止状态")
+                    raise RunStorageError("已收到停止请求，但无法保存停止状态。") from exc
+            return run.snapshot()
+
     def media_path(self, run_id: str, clip_id: str) -> Path | None:
         with self._lock:
             path = self._history.media_path(run_id, clip_id)
@@ -197,12 +230,20 @@ class Workbench:
     def _process(self, run: _Run) -> None:
         def enter_stage(stage: str) -> None:
             with self._lock:
+                run.admit_work()
                 run.status = "running"
                 if stage == "select" and stage in run.started:
                     del run.started[run.started.index(stage):]
                 run.started.append(stage)
                 self._history.record(run.snapshot())
 
+        def publish_spend(spent_usd: float) -> None:
+            # PaidRequests calls this under the same lock as stop and snapshots.
+            if run.spent_usd != spent_usd:
+                run.spent_usd = spent_usd
+                self._history.record(run.snapshot())
+
+        paid = PaidRequests(self._lock, admit_work=run.admit_work, on_spend=publish_spend)
         try:
             enter_stage("source")
             run_dir = self.runs_dir / run.id
@@ -233,6 +274,7 @@ class Workbench:
                 asr_price_per_hour_usd=self._asr_price,
                 llm_price_per_1m_input_usd=self._llm_price_in,
                 llm_price_per_1m_output_usd=self._llm_price_out,
+                paid=paid,
             )
             job_dir = Path(prepared["job_dir"])
             relative_job = job_dir.relative_to(run_dir).as_posix()
@@ -265,17 +307,18 @@ class Workbench:
                 selection = _Selection(selection_id, selected["title"], selected["start"], selected["end"])
                 path = _managed_file(Path(result["output_path"]), job_dir)
                 clip = _Clip(uuid4().hex, selection, result["duration_seconds"])
-                # The pipeline's latest selection and check files are mutable; the
-                # records referenced by delivered clips must not be.
-                check_path = selection_dir(selection_id) / "check.json"
-                write_json(check_path, read_json(_managed_file(job_dir / result["check"]["report"], job_dir)))
-                entry = {"id": clip.id, "selection_id": selection.id,
-                         "media": path.relative_to(run_dir).as_posix(),
-                         "check": check_path.relative_to(run_dir).as_posix()}
-                manifest["clips"].append(entry)
-                manifest.setdefault("clip", entry)
-                write_json(journal, manifest)
                 with self._lock:
+                    run.admit_work()
+                    # The pipeline's latest selection and check files are mutable;
+                    # the records referenced by delivered clips must not be.
+                    check_path = selection_dir(selection_id) / "check.json"
+                    write_json(check_path, read_json(_managed_file(job_dir / result["check"]["report"], job_dir)))
+                    entry = {"id": clip.id, "selection_id": selection.id,
+                             "media": path.relative_to(run_dir).as_posix(),
+                             "check": check_path.relative_to(run_dir).as_posix()}
+                    manifest["clips"].append(entry)
+                    manifest.setdefault("clip", entry)
+                    write_json(journal, manifest)
                     clips = [*run.clips, clip]
                     status = "completed" if len(clips) == run.count else "running"
                     published = replace(run, clips=clips, status=status)
@@ -288,19 +331,35 @@ class Workbench:
                 price_per_1m_input_usd=self._llm_price_in,
                 price_per_1m_output_usd=self._llm_price_out,
                 on_stage=enter_stage, on_selection=record_selection, on_delivery=record_delivery,
+                paid=paid,
             )
         except BatchIncomplete as exc:
-            self._fail(run, str(exc), stage_failed=exc.stage_failed)
+            self._fail(run, str(exc), reason_code=exc.reason_code, stage_failed=exc.stage_failed)
         except BudgetExceeded as exc:
-            self._fail(run, str(exc))
+            reason = {
+                "budget_limit": "已达到预算上限",
+                "budget_approval": "已达到预算的 80%，未获继续授权",
+                "budget_estimate": "预计继续转写会触发预算保护",
+                "agent_budget": "剩余预算不足以再启动选片",
+            }.get(exc.reason_code, "已触发预算保护")
+            self._fail(run, f"{reason}，已停止提交新付费请求（已计花费 ${run.spent_usd:.2f}）。",
+                       reason_code=exc.reason_code)
+        except WorkStopped:
+            self._fail(run, _MANUAL_STOP)
         except Exception:
-            LOGGER.exception("剪辑台任务 %s 在 %s 阶段失败", run.id, run.started[-1])
+            LOGGER.exception("剪辑台任务 %s 在 %s 阶段失败", run.id, run.started[-1] if run.started else "queued")
             self._fail(run, "此阶段处理失败，未交齐指定成片数。可在启动剪辑台的终端查看详细信息。")
 
-    def _fail(self, run: _Run, message: str, *, stage_failed: bool = True) -> None:
+    def _fail(
+        self, run: _Run, message: str, *, reason_code: str = "processing_error", stage_failed: bool = True,
+    ) -> None:
         with self._lock:
             run.status = "incomplete"
-            run.message = message
+            if run.reason_code == "manual_stop":
+                run.message = _MANUAL_STOP
+            else:
+                run.reason_code = reason_code
+                run.message = message
             if stage_failed and run.started:
                 run.failed_stage = run.started[-1]
             self._history.record(run.snapshot())

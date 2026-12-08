@@ -115,7 +115,12 @@ def _load(journal: Path) -> _Entry:
         clip.update(clip_urls(run_id, clip_id))
     if run["status"] in ACTIVE:
         run["status"] = "incomplete"
-        run["message"] = "上次任务已中断，本次启动未自动继续处理。"
+        interrupted = "上次任务已中断，本次启动未自动继续处理。"
+        if run.get("reason_code") == "manual_stop":
+            run["message"] = "已请求手动停止；进程退出前可能未收到全部用量。" + interrupted
+        else:
+            run["reason_code"] = "app_interrupted"
+            run["message"] = interrupted
         for stage in run["stages"]:
             if stage["status"] == "running":
                 stage["status"] = "interrupted"

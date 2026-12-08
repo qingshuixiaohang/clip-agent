@@ -6,7 +6,7 @@ import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .workbench import BusyRun, InvalidRun, RunStorageError, Workbench
+from .workbench import BusyRun, InvalidRun, MissingRun, RunStorageError, Workbench
 
 _ASSETS = Path(__file__).with_name("workbench_ui")
 _PAGES = {
@@ -17,6 +17,7 @@ _PAGES = {
     "/workbench-history.js": ("workbench-history.js", "text/javascript; charset=utf-8"),
 }
 _RUN_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})")
+_STOP_ROUTE = re.compile(r"/api/runs/([0-9a-f]{32})/stop")
 _MEDIA_ROUTE = re.compile(r"/media/([0-9a-f]{32})/([0-9a-f]{32})\.mp4(/download)?")
 _MAX_BODY_BYTES = 4096
 _CSP = (
@@ -87,7 +88,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length)
         if not self._allow():
             return
-        if self.path != "/api/run":
+        stop = _STOP_ROUTE.fullmatch(self.path)
+        if self.path != "/api/run" and stop is None:
             self._send_json(404, {"error": "找不到此剪辑台资源。"})
             return
         if (
@@ -100,13 +102,16 @@ class _Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise ValueError
             payload = json.loads(body)
-            if not isinstance(payload, dict) or set(payload) != {"link", "count"}:
+            if not isinstance(payload, dict) or set(payload) != (set() if stop else {"link", "count"}):
                 raise ValueError
         except (ValueError, RecursionError):
-            self._send_json(400, {"error": "需要录播链接和指定成片数。"})
+            self._send_json(400, {"error": "停止请求须为空对象。" if stop else "需要录播链接和指定成片数。"})
             return
         try:
-            run = self.server.workbench.start(payload["link"], payload["count"])
+            app = self.server.workbench
+            run = app.stop(stop[1]) if stop else app.start(payload["link"], payload["count"])
+        except MissingRun as exc:
+            self._send_json(404, {"error": str(exc)})
         except InvalidRun as exc:
             self._send_json(400, {"error": str(exc)})
         except BusyRun as exc:

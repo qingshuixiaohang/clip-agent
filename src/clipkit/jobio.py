@@ -75,12 +75,13 @@ def budget_gate(state: dict, spent_usd: float, note: str = "下一步") -> None:
         raise BudgetExceeded(
             f"预算 ${limit:.2f} 已用完（已花 ${spent_usd:.2f}），停止{note}"
         )
-    if spent_usd >= limit * 0.8 and not approved:
+    if spent_usd >= round(limit * 0.8, 6) and not approved:
         raise BudgetExceeded(
             f"花费 ${spent_usd:.2f} 已达到预算的 80%（上限 ${limit:.2f}），"
             f"已暂停{note}。确认后运行 "
             "`clipkit budget <任务> --approve-over-80`，"
-            "或设置环境变量 CLIPKIT_ALLOW_OVER_80=1"
+            "或设置环境变量 CLIPKIT_ALLOW_OVER_80=1",
+            reason_code="budget_approval",
         )
 
 

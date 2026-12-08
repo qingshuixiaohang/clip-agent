@@ -52,12 +52,15 @@
             <input id="count" type="number" required min="1" max="10" step="1" value="3">
           </div>
           <button id="start" class="primary" type="submit" disabled>一键剪</button>
+          <button id="stop-run" class="stop-run" type="button" hidden disabled>停止</button>
         </div>
         <p class="fixture-note">测试链接不会联网。使用合成音画和固定双语台词。</p>
         <p id="request-error" class="error" role="alert" hidden></p>
       </form>
       <div class="progress">
         <div class="progress-heading"><h3>处理阶段</h3><span id="run-status" role="status">就绪</span></div>
+        <p id="run-spend" class="panel-foot run-spend">已计花费：—</p>
+        <p class="fixture-note">按可取得的用量和配置单价计入；已发出的请求仍可能计费。</p>
         <ol id="stages" class="stages" aria-label="处理阶段"></ol>
       </div>
     </section>

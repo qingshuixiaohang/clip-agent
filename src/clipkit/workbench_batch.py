@@ -4,8 +4,9 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .errors import ClipkitError
-from .jobio import ensure_budget, load_job, load_state, read_json, save_state, write_json
+from .jobio import load_job, load_state, read_json, save_state, write_json
 from .llm import JsonChatProvider
+from .paid_requests import PaidRequests
 from .produce import produce_job
 from .selection import CANDIDATES_PATH, SELECTION_PATH
 
@@ -28,8 +29,9 @@ _CHECK_LABELS = {
 class BatchIncomplete(ClipkitError):
     """An expected batch failure whose message is safe to show in the Workbench."""
 
-    def __init__(self, message: str, *, stage_failed: bool = True):
+    def __init__(self, message: str, *, reason_code: str = "selection_error", stage_failed: bool = True):
         super().__init__(message)
+        self.reason_code = reason_code
         self.stage_failed = stage_failed
 
 
@@ -44,41 +46,45 @@ def produce_batch(
     on_stage: Callable[[str], None],
     on_selection: Callable[[dict], str],
     on_delivery: Callable[[str, dict], None],
+    paid: PaidRequests,
 ) -> None:
     source_fingerprint = load_job(job_dir)["input_fingerprint"]
     candidates = {row["id"]: row for row in read_json(job_dir / CANDIDATES_PATH)["candidates"]}
     delivered: list[dict] = []
     while len(delivered) < count:
         on_stage("select")
-        selected = _select_next(job_dir, count, delivered, source_fingerprint, candidates, select)
+        selected = _select_next(job_dir, count, delivered, source_fingerprint, candidates, select, paid)
         selection_id = on_selection(selected)
         if selected.get("none"):
-            raise BatchIncomplete("没有更多内容完整、且不重复的时刻。", stage_failed=False)
+            raise BatchIncomplete("没有更多内容完整、且不重复的时刻。",
+                                  reason_code="no_more_moments", stage_failed=False)
 
         result = produce_job(
             job_dir, llm, on_stage=on_stage,
             price_per_1m_input_usd=price_per_1m_input_usd,
             price_per_1m_output_usd=price_per_1m_output_usd,
+            paid=paid,
         )
         if not result["check"]["ok"]:
             reasons = "、".join(
                 _CHECK_LABELS.get(code, "成片质量不符合要求")
                 for code in result["check"]["failed_checks"]
             )
-            raise BatchIncomplete(f"成片未通过自检：{reasons or '成片质量不符合要求'}。")
+            raise BatchIncomplete(f"成片未通过自检：{reasons or '成片质量不符合要求'}。",
+                                  reason_code="self_check_failed")
         on_delivery(selection_id, result)
         delivered.append(selected)
 
 
 def _select_next(
     job_dir: Path, count: int, delivered: list[dict], source_fingerprint: str,
-    candidates: dict[str, dict], select: Callable[[Path], None],
+    candidates: dict[str, dict], select: Callable[[Path], None], paid: PaidRequests,
 ) -> dict:
     retry_reason = None
     # Allow one correction for a repeated moment; never loop indefinitely to fill the count.
     for _ in range(2):
         state = load_state(job_dir)
-        ensure_budget(state, "启动选片 Agent")
+        paid.admit(state, "启动选片 Agent")
         write_json(job_dir / SELECTION_REQUEST_PATH, {
             "count": count,
             "delivered": [
@@ -96,7 +102,11 @@ def _select_next(
         # A no-op selector must not inherit the previous slot's valid record.
         if state["steps"].pop("select", None) is not None:
             save_state(job_dir, state)
-        select(job_dir)
+        paid.admit(state, "启动选片 Agent")
+        try:
+            select(job_dir)
+        finally:
+            paid.observe_spend(load_state(job_dir))
         selected = _read_selection(job_dir, source_fingerprint, candidates)
         if selected.get("none") or not any(_same_moment(selected, item) for item in delivered):
             return selected

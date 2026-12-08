@@ -15,7 +15,8 @@ from .jobio import (
     save_state,
     write_json,
 )
-from .llm import JsonChatProvider, LlmError, cost_from_usage
+from .llm import JsonChatProvider, LlmError, billed_chat, cost_from_usage
+from .paid_requests import PaidRequests
 
 TRANSCRIPT_PATH = "artifacts/transcript.json"
 TRANSLATE_DIR = "artifacts/translate"
@@ -39,6 +40,7 @@ def translate_range(
     context_seconds: float = 60.0,
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
+    paid: PaidRequests | None = None,
 ) -> dict:
     if start < 0:
         raise ClipkitError("开始时间不能为负数")
@@ -136,7 +138,8 @@ def translate_range(
         content_fingerprint = None
         _, step_fingerprint = _fingerprints(None)
 
-    ensure_budget(state, "翻译")
+    if not paid:
+        ensure_budget(state, "翻译")
     steps = state.setdefault("steps", {})
     step = {
         "status": "running",
@@ -151,9 +154,16 @@ def translate_range(
     steps["translate"] = step
     save_state(job_dir, state)
 
+    workbench_request = billed_chat(
+        provider, paid, job_dir, state, "translate", "继续翻译",
+        price_per_1m_input_usd, price_per_1m_output_usd,
+    ) if paid else None
+
     def request(system: str, user: str) -> tuple[dict, dict]:
         # Bill each provider response once, even when a later range replaces the
         # active translate step or a failed parse is retried from cache.
+        if workbench_request:
+            return workbench_request(system, user)
         ensure_budget(state, "继续翻译")
         raw, usage = provider.complete_json(system, user)
         cost = cost_from_usage(usage, price_per_1m_input_usd, price_per_1m_output_usd)

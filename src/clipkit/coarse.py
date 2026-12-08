@@ -1,6 +1,7 @@
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -17,7 +18,8 @@ from .jobio import (
     save_state,
     write_json,
 )
-from .llm import JsonChatProvider, LlmError, cost_from_usage
+from .llm import JsonChatProvider, LlmError, billed_chat, cost_from_usage
+from .paid_requests import PaidRequests
 
 TRANSCRIPT_PATH = "artifacts/transcript.json"
 CANDIDATES_PATH = "artifacts/candidates.json"
@@ -92,6 +94,7 @@ def coarse_job(
     price_per_1m_input_usd: float = 0.0,
     price_per_1m_output_usd: float = 0.0,
     workers: int = DEFAULT_COARSE_WORKERS,
+    paid: PaidRequests | None = None,
 ) -> dict:
     if top is not None and top <= 0:
         raise ClipkitError("候选数量必须大于 0")
@@ -143,7 +146,8 @@ def coarse_job(
             job_dir, job, read_json(candidates_path), reused=True
         )
 
-    ensure_budget(state, "粗筛")
+    if not paid:
+        ensure_budget(state, "粗筛")
     step = {
         "status": "running",
         "input_fingerprint": step_fingerprint,
@@ -151,7 +155,7 @@ def coarse_job(
         "started_at": now(),
         "finished_at": None,
         "duration_seconds": None,
-        "cost_usd": 0.0,
+        "cost_usd": step.get("cost_usd", 0.0) if paid else 0.0,
         "error": None,
     }
     state.setdefault("steps", {})["coarse"] = step
@@ -172,32 +176,32 @@ def coarse_job(
             price_per_1m_output_usd,
             state,
             workers=workers,
+            paid=paid,
         )
         step.update(
             status="done",
             artifact=CANDIDATES_PATH,
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=artifact["cost_usd"],
             summary={
                 "candidate_count": len(artifact["candidates"]),
                 "window_count": artifact["window_count"],
                 "cost_usd": artifact["cost_usd"],
             },
         )
+        if not paid:
+            step["cost_usd"] = artifact["cost_usd"]
     except Exception as exc:
         step.update(
             status="failed",
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=_cached_cost(
-                job_dir,
-                cache_fingerprint,
-                price_per_1m_input_usd,
-                price_per_1m_output_usd,
-            ),
             error=str(exc),
         )
+        if not paid:
+            step["cost_usd"] = _cached_cost(
+                job_dir, cache_fingerprint, price_per_1m_input_usd, price_per_1m_output_usd,
+            )
         recompute_budget(state)
         save_state(job_dir, state)
         if isinstance(exc, ClipkitError):
@@ -223,6 +227,7 @@ def _run_coarse(
     state: dict,
     *,
     workers: int = DEFAULT_COARSE_WORKERS,
+    paid: PaidRequests | None = None,
 ) -> dict:
     coarse_dir = job_dir / COARSE_DIR
     coarse_dir.mkdir(parents=True, exist_ok=True)
@@ -253,6 +258,8 @@ def _run_coarse(
     new_cost = 0.0
     budget = state.get("budget") or {}
     spent_before = float(budget.get("spent_usd") or 0.0)
+    request = (billed_chat(provider, paid, job_dir, state, "coarse", "继续粗筛", price_in, price_out)
+               if paid else provider.complete_json)
 
     def record(raw: dict, meta: dict, batch: list[dict], cached: bool) -> None:
         nonlocal total_cost, new_cost
@@ -265,7 +272,7 @@ def _run_coarse(
         )
         batch_cost = cost_from_usage(usage, price_in, price_out)
         total_cost += batch_cost
-        if not cached:
+        if not cached and not paid:
             new_cost += batch_cost
             budget_gate(state, spent_before + new_cost, "继续粗筛")
         score_map.update(_parse_scores(raw, batch))
@@ -282,7 +289,7 @@ def _run_coarse(
         if workers == 1 or len(pending) == 1:
             for item in pending:
                 raw, meta = _coarse_batch(
-                    item, provider, cache_fingerprint
+                    item, provider, cache_fingerprint, request
                 )
                 record(raw, meta, item["batch"], False)
         else:
@@ -293,6 +300,7 @@ def _run_coarse(
                         item,
                         provider,
                         cache_fingerprint,
+                        request,
                     ): item
                     for item in pending
                 }
@@ -360,6 +368,7 @@ def _coarse_batch(
     item: dict,
     provider: JsonChatProvider,
     cache_fingerprint: str,
+    request: Callable[[str, str], tuple[dict, dict]],
 ) -> tuple[dict, dict]:
     batch = item["batch"]
     user_payload = {
@@ -374,9 +383,7 @@ def _coarse_batch(
             for window in batch
         ],
     }
-    raw, usage = provider.complete_json(
-        COARSE_SYSTEM, json.dumps(user_payload, ensure_ascii=False)
-    )
+    raw, usage = request(COARSE_SYSTEM, json.dumps(user_payload, ensure_ascii=False))
     meta = {
         "provider": provider.name,
         "model": provider.model,

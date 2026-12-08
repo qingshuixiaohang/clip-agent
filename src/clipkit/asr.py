@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Protocol
@@ -26,6 +27,7 @@ from .jobio import (
     save_state,
     write_json,
 )
+from .paid_requests import PaidRequests
 
 ASR_DIR = "artifacts/asr"
 TRANSCRIPT_PATH = "artifacts/transcript.json"
@@ -37,7 +39,9 @@ DEFAULT_ASR_WORKERS = 4
 
 
 class AsrError(ClipkitError):
-    pass
+    def __init__(self, message: str, *, duration: float | None = None):
+        super().__init__(message)
+        self.duration = duration
 
 
 class AsrProvider(Protocol):
@@ -65,7 +69,9 @@ class HttpAsrProvider:
         self.api_key = api_key
         self.timeout = timeout
 
-    def transcribe(self, audio_path: Path, *, language: str = "ja") -> dict:
+    def transcribe(
+        self, audio_path: Path, *, language: str = "ja", before_submit: Callable[[], None] | None = None,
+    ) -> dict:
         url = self.base_url + "/audio/transcriptions"
         body, content_type = _multipart_body(
             audio_path,
@@ -80,8 +86,11 @@ class HttpAsrProvider:
         if self.api_key:
             request.add_header("Authorization", f"Bearer {self.api_key}")
 
+        opener = opener_for(url)
         try:
-            with opener_for(url).open(request, timeout=self.timeout) as response:
+            if before_submit:
+                before_submit()
+            with opener.open(request, timeout=self.timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
@@ -96,7 +105,10 @@ class HttpAsrProvider:
         except json.JSONDecodeError as exc:
             raise AsrError(f"ASR 接口返回的不是合法 JSON：{exc}") from exc
 
-        _validate_payload(payload)
+        try:
+            _validate_payload(payload)
+        except AsrError as exc:
+            raise AsrError(str(exc), duration=_reported_duration(payload)) from exc
         return payload
 
 
@@ -122,7 +134,9 @@ class BailianAsrProvider:
         self.timeout = timeout
         self.sample_rate = sample_rate
 
-    def transcribe(self, audio_path: Path, *, language: str = "ja") -> dict:
+    def transcribe(
+        self, audio_path: Path, *, language: str = "ja", before_submit: Callable[[], None] | None = None,
+    ) -> dict:
         url = self._endpoint()
         data_uri, audio_format = _encode_audio(audio_path, self.MAX_ENCODED_BYTES)
         body = {
@@ -156,8 +170,11 @@ class BailianAsrProvider:
         if self.api_key:
             request.add_header("Authorization", f"Bearer {self.api_key}")
 
+        opener = opener_for(url)
         try:
-            with opener_for(url).open(request, timeout=self.timeout) as response:
+            if before_submit:
+                before_submit()
+            with opener.open(request, timeout=self.timeout) as response:
                 content_type = response.headers.get_content_type()
                 raw = response.read()
         except urllib.error.HTTPError as exc:
@@ -424,6 +441,7 @@ def transcribe_job(
     language: str = "ja",
     price_per_hour_usd: float = 0.0,
     workers: int = DEFAULT_ASR_WORKERS,
+    paid: PaidRequests | None = None,
 ) -> dict:
     if workers < 1 or workers > 16:
         raise ClipkitError("并行转写数必须在 1 到 16 之间")
@@ -454,7 +472,8 @@ def transcribe_job(
         return _result(job_dir, job, read_json(transcript_path), reused=True)
 
     manifest = json.loads(manifest_bytes)
-    ensure_budget(state, "语音识别")
+    if not paid:
+        ensure_budget(state, "语音识别")
     step = {
         "status": "running",
         "input_fingerprint": step_fingerprint,
@@ -462,7 +481,7 @@ def transcribe_job(
         "started_at": now(),
         "finished_at": None,
         "duration_seconds": None,
-        "cost_usd": 0.0,
+        "cost_usd": step.get("cost_usd", 0.0) if paid else 0.0,
         "error": None,
     }
     state.setdefault("steps", {})["transcribe"] = step
@@ -478,13 +497,13 @@ def transcribe_job(
             price_per_hour_usd,
             state,
             workers=workers,
+            paid=paid,
         )
         step.update(
             status="done",
             artifact=TRANSCRIPT_PATH,
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=transcript["cost_usd"],
             summary={
                 "transcript": TRANSCRIPT_PATH,
                 "segment_count": len(transcript["segments"]),
@@ -492,16 +511,17 @@ def transcribe_job(
                 "cost_usd": transcript["cost_usd"],
             },
         )
+        if not paid:
+            step["cost_usd"] = transcript["cost_usd"]
     except Exception as exc:
         step.update(
             status="failed",
             finished_at=now(),
             duration_seconds=round(time.perf_counter() - started, 3),
-            cost_usd=_cached_cost(
-                job_dir, manifest, provider, language, price_per_hour_usd
-            ),
             error=str(exc),
         )
+        if not paid:
+            step["cost_usd"] = _cached_cost(job_dir, manifest, provider, language, price_per_hour_usd)
         recompute_budget(state)
         save_state(job_dir, state)
         if isinstance(exc, ClipkitError):
@@ -522,6 +542,7 @@ def _run_transcription(
     state: dict,
     *,
     workers: int = DEFAULT_ASR_WORKERS,
+    paid: PaidRequests | None = None,
 ) -> dict:
     asr_dir = job_dir / ASR_DIR
     asr_dir.mkdir(parents=True, exist_ok=True)
@@ -555,28 +576,49 @@ def _run_transcription(
 
     pending = [item for item in items if not item["from_cache"]]
     if pending:
-        budget = state.get("budget") or {}
-        spent_before = float(budget.get("spent_usd") or 0.0)
+        note = "继续调用语音识别"
         estimated_new_cost = sum(
-            float(item["chunk"]["duration_seconds"])
-            / 3600
-            * price_per_hour_usd
-            for item in pending
+            float(item["chunk"]["duration_seconds"]) / 3600 * price_per_hour_usd for item in pending
         )
-        budget_gate(
-            state, spent_before + estimated_new_cost, "继续调用语音识别"
-        )
+        if paid:
+            paid.admit(state, note, estimated_usd=estimated_new_cost)
+        else:
+            budget_gate(state, float(state["budget"]["spent_usd"]) + estimated_new_cost, note)
+
+        def transcribe(item: dict) -> dict:
+            if not paid:
+                return provider.transcribe(item["audio_path"], language=language)
+            estimated_duration = float(item["chunk"]["duration_seconds"])
+
+            def admit() -> None:
+                paid.admit(state, note, estimated_usd=estimated_duration / 3600 * price_per_hour_usd)
+
+            def bill(duration: float) -> None:
+                paid.bill(job_dir, state, "transcribe", duration / 3600 * price_per_hour_usd)
+
+            try:
+                if isinstance(provider, (HttpAsrProvider, BailianAsrProvider)):
+                    raw = provider.transcribe(item["audio_path"], language=language, before_submit=admit)
+                else:
+                    admit()
+                    raw = provider.transcribe(item["audio_path"], language=language)
+            except AsrError as exc:
+                if exc.duration is not None:
+                    bill(exc.duration)
+                raise
+            duration = _reported_duration(raw)
+            bill(estimated_duration if duration is None else duration)
+            return raw
+
+        def run_chunk(item: dict) -> None:
+            _transcribe_chunk(item, provider, language, transcribe, use_reported_duration=paid is not None)
+
         if workers == 1 or len(pending) == 1:
             for item in pending:
-                _transcribe_chunk(item, provider, language)
+                run_chunk(item)
         else:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(
-                        _transcribe_chunk, item, provider, language
-                    ): item
-                    for item in pending
-                }
+                futures = [pool.submit(run_chunk, item) for item in pending]
                 try:
                     for future in as_completed(futures):
                         future.result()
@@ -596,7 +638,7 @@ def _run_transcription(
         from_cache = item["from_cache"]
 
         duration = float(
-            meta.get("duration_seconds") or chunk["duration_seconds"]
+            meta.get("duration_seconds", chunk["duration_seconds"])
         )
         cost = round(duration / 3600 * price_per_hour_usd, 6)
         total_cost += cost
@@ -671,11 +713,23 @@ def _load_cached_chunk(
     return None, None
 
 
+def _reported_duration(raw: object) -> float | None:
+    if not isinstance(raw, dict):
+        return None
+    usage = raw.get("usage")
+    for value in (usage.get("duration") if isinstance(usage, dict) else None, raw.get("duration")):
+        if type(value) in (int, float) and 0 <= value < float("inf"):
+            return float(value)
+    return None
+
+
 def _transcribe_chunk(
-    item: dict, provider: AsrProvider, language: str
+    item: dict, provider: AsrProvider, language: str, request: Callable[[dict], dict],
+    *, use_reported_duration: bool,
 ) -> None:
     chunk = item["chunk"]
-    raw = provider.transcribe(item["audio_path"], language=language)
+    raw = request(item)
+    duration = _reported_duration(raw) if use_reported_duration else None
     meta = {
         "cache_version": CACHE_VERSION,
         "provider": provider.name,
@@ -683,7 +737,7 @@ def _transcribe_chunk(
         "language": language,
         "chunk_index": item["index"],
         "chunk_sha256": item["chunk_sha"],
-        "duration_seconds": float(chunk["duration_seconds"]),
+        "duration_seconds": float(chunk["duration_seconds"]) if duration is None else duration,
         "requested_at": now(),
     }
     write_json(item["raw_path"], raw)

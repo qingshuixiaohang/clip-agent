@@ -1,0 +1,61 @@
+"""Workbench admission and receipts; CLI stages can still run without a live run."""
+
+import math
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from pathlib import Path
+
+from .errors import BudgetExceeded, ClipkitError
+from .jobio import budget_gate, recompute_budget, save_state
+
+
+class PaidRequests:
+    def __init__(
+        self,
+        lock: AbstractContextManager,
+        *,
+        admit_work: Callable[[], None],
+        on_spend: Callable[[float], None],
+    ):
+        self._lock = lock
+        self._admit_work = admit_work
+        self._on_spend = on_spend
+        self._blocked: tuple[str, str] | None = None
+
+    def admit(self, state: dict, note: str, *, estimated_usd: float = 0.0) -> None:
+        # Workers call this at the provider boundary, not when futures are queued.
+        # The same lock serializes a stop request, admission, and usage settlement.
+        with self._lock:
+            self._admit_work()
+            if self._blocked is not None:
+                message, code = self._blocked
+                raise BudgetExceeded(message, reason_code=code)
+            spent = float(state["budget"]["spent_usd"])
+            try:
+                budget_gate(state, spent, note)
+                if estimated_usd:
+                    try:
+                        budget_gate(state, round(spent + estimated_usd, 6), note)
+                    except BudgetExceeded as exc:
+                        raise BudgetExceeded("预计转写费用会触发预算保护", reason_code="budget_estimate") from exc
+            except BudgetExceeded as exc:
+                self._blocked = str(exc), exc.reason_code
+                raise
+
+    def observe_spend(self, state: dict) -> None:
+        # Selection runs out of process and records its usage in the prepared job.
+        with self._lock:
+            self._on_spend(state["budget"]["spent_usd"])
+
+    def bill(self, job_dir: Path, state: dict, step_id: str, cost: float) -> None:
+        # Success, failure, and a concurrent stop do not undo an admitted charge.
+        if not math.isfinite(cost) or cost < 0:
+            raise ClipkitError("付费服务返回了无效的用量")
+        if not cost:
+            return
+        with self._lock:
+            step = state["steps"][step_id]
+            step["cost_usd"] = round(float(step.get("cost_usd") or 0) + cost, 6)
+            recompute_budget(state)
+            save_state(job_dir, state)
+            self._on_spend(state["budget"]["spent_usd"])

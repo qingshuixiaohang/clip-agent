@@ -13,6 +13,7 @@ from .jobio import (
     write_json,
 )
 from .llm import JsonChatProvider
+from .paid_requests import PaidRequests
 from .render import render_clip
 from .selection import load_selection
 from .subtitles import (
@@ -45,7 +46,10 @@ def produce_job(
     silent_db: float = -45.0,
     black_ratio_limit: float = 0.7,
     on_stage: Callable[[str], None] | None = None,
+    paid: PaidRequests | None = None,
 ) -> dict:
+    if on_stage:
+        on_stage("translate")
     job = load_job(job_dir)
     state = load_state(job_dir)
     selection = load_selection(job_dir, state)
@@ -64,8 +68,6 @@ def produce_job(
     save_state(job_dir, state)
 
     try:
-        if on_stage:
-            on_stage("translate")
         translation = translate_range(
             job_dir,
             provider,
@@ -73,6 +75,7 @@ def produce_job(
             end=end,
             price_per_1m_input_usd=price_per_1m_input_usd,
             price_per_1m_output_usd=price_per_1m_output_usd,
+            paid=paid,
         )
         if on_stage:
             on_stage("subtitles")
