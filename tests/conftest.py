@@ -137,6 +137,7 @@ class _FakeAsrServer(http.server.ThreadingHTTPServer):
         self.fail_at = None
         self.segments_every = None
         self.sse = False
+        self.no_words_at = None
 
 
 def _wav_seconds(data: bytes) -> float:
@@ -275,6 +276,18 @@ class _FakeAsrHandler(http.server.BaseHTTPRequestHandler):
             and len(self.server.calls) == self.server.fail_at
         ):
             self._send_json({"error": "injected failure"}, status=500)
+            return
+        if (
+            self.server.no_words_at is not None
+            and len(self.server.calls) == self.server.no_words_at
+        ):
+            self._send_json(
+                {
+                    "code": "CLIENT_ERROR",
+                    "message": "ASR_RESPONSE_HAVE_NO_WORDS",
+                },
+                status=400,
+            )
             return
 
         duration = _wav_seconds(audio_bytes)

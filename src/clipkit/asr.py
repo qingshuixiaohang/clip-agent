@@ -159,6 +159,13 @@ class BailianAsrProvider:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()
+            if _is_no_words_error(detail):
+                return {
+                    "language": language,
+                    "text": "",
+                    "segments": [],
+                    "duration": None,
+                }
             raise AsrError(
                 f"ASR 接口返回 {exc.code}：{detail or exc.reason}"
             ) from exc
@@ -187,6 +194,11 @@ class BailianAsrProvider:
         if self.base_url.endswith(self.ENDPOINT_PATH):
             return self.base_url
         return self.base_url + self.ENDPOINT_PATH
+
+
+def _is_no_words_error(detail: str) -> bool:
+    """百炼对纯音乐/静场切片返回 400 ASR_RESPONSE_HAVE_NO_WORDS，应当视为空结果。"""
+    return "ASR_RESPONSE_HAVE_NO_WORDS" in detail
 
 
 def _encode_audio(audio_path: Path, max_encoded: int) -> tuple[str, str]:

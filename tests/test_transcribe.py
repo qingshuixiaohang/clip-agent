@@ -116,6 +116,25 @@ def test_transcribe_bailian_parses_sse_stream(
     ]
 
 
+def test_transcribe_bailian_treats_no_words_chunk_as_empty(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+    fake_asr.no_words_at = 2
+
+    result = _transcribe_bailian(run_cli, job_dir, fake_asr)
+
+    assert result.returncode == 0, result.stderr
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert [segment["text"] for segment in transcript["segments"]] == [
+        "bailian-0",
+        "bailian-2",
+    ]
+    assert transcript["chunks"][1]["segment_count"] == 0
+
+
 def test_transcribe_stitches_timestamps_and_records_cost(
     run_cli, silent_video, tmp_path, fake_asr
 ):
