@@ -1,0 +1,16 @@
+.recent-runs { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .75rem; }
+.history-heading { display: flex; align-items: center; justify-content: space-between; gap: .55rem; }
+.history-list {
+  display: grid; gap: .35rem; max-height: 16rem; overflow: auto;
+  margin: .48rem 0 0; padding: .2rem; list-style: none;
+}
+.history-list button {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; width: 100%;
+  gap: .45rem; align-items: center; text-align: start; font-size: .78rem;
+}
+.history-list button[aria-pressed="true"] { border-color: var(--accent); }
+.history-list button:hover { background: var(--panel); }
+.history-source { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.history-context { margin-block: .25rem .4rem; }
+#history-error { margin-top: .35rem; font-size: .82rem; }
+.stages li[data-status="interrupted"] { color: var(--danger); }
