@@ -1,0 +1,243 @@
+import json
+import sys
+from pathlib import Path
+
+
+FAKE_SELECT = """
+import json
+import os
+import subprocess
+import sys
+
+job = os.environ["CLIPKIT_JOB_DIR"]
+result = subprocess.run(
+    [
+        sys.executable,
+        "-m",
+        "clipkit",
+        "select",
+        job,
+        "--start",
+        "0",
+        "--end",
+        "10",
+        "--title",
+        "模拟选片",
+        "--reason",
+        "模拟理由，用来测试自动流程。",
+        "--evidence",
+        "00:00:04.400 模拟转写证据",
+        "--json",
+    ],
+    capture_output=True,
+    text=True,
+    env=os.environ,
+)
+if result.returncode != 0:
+    sys.stderr.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    sys.exit(result.returncode)
+print(
+    json.dumps(
+        {
+            "result": "选好了",
+            "session_id": "fake-session",
+            "total_cost_usd": 0.01,
+        },
+        ensure_ascii=False,
+    )
+)
+"""
+
+FAKE_NO_SELECT = """
+import json
+print(json.dumps({"result": "我什么都没选", "session_id": "fake-session"}))
+"""
+
+FAKE_SELECT_THEN_RETRY = """
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+counter = Path(os.environ["CLIPKIT_TEST_COUNTER"])
+attempt = int(counter.read_text()) if counter.is_file() else 0
+counter.write_text(str(attempt + 1))
+start, end = ("10", "20") if attempt == 0 else ("0", "10")
+job = os.environ["CLIPKIT_JOB_DIR"]
+result = subprocess.run(
+    [
+        sys.executable,
+        "-m",
+        "clipkit",
+        "select",
+        job,
+        "--start",
+        start,
+        "--end",
+        end,
+        "--title",
+        "第一版" if attempt == 0 else "重选版",
+        "--reason",
+        "模拟理由，用来测试自检失败后的重选。",
+        "--evidence",
+        "00:00:04.400 模拟转写证据",
+        "--json",
+    ],
+    capture_output=True,
+    text=True,
+    env=os.environ,
+)
+if result.returncode != 0:
+    sys.stderr.write(result.stdout)
+    sys.stderr.write(result.stderr)
+    sys.exit(result.returncode)
+print(
+    json.dumps(
+        {
+            "result": "选好了",
+            "session_id": f"fake-session-{attempt + 1}",
+            "total_cost_usd": 0.01,
+        },
+        ensure_ascii=False,
+    )
+)
+"""
+
+
+def _env(fake_asr, fake_llm):
+    return {
+        "CLIPKIT_ASR_BASE_URL": (
+            f"http://127.0.0.1:{fake_asr.server_address[1]}/v1"
+        ),
+        "CLIPKIT_ASR_MODEL": "fake-asr",
+        "CLIPKIT_LLM_BASE_URL": (
+            f"http://127.0.0.1:{fake_llm.server_address[1]}/v1"
+        ),
+        "CLIPKIT_LLM_MODEL": "fake-llm",
+    }
+
+
+def _fake_command(tmp_path, source):
+    script = tmp_path / "fake_claude.py"
+    script.write_text(source, encoding="utf-8")
+    return f'"{sys.executable}" "{script}"'
+
+
+def test_agent_runs_claude_and_produces(
+    run_cli, transcribed_job, silent_video, fake_asr, fake_llm, tmp_path
+):
+    command = _fake_command(tmp_path, FAKE_SELECT)
+
+    result = run_cli(
+        "agent",
+        silent_video,
+        "--jobs-dir",
+        transcribed_job.parent,
+        "--claude-command",
+        command,
+        "--model",
+        "fake-model",
+        "--json",
+        env_extra=_env(fake_asr, fake_llm),
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["agent"]["session_id"] == "fake-session"
+    assert payload["cost_usd"] >= 0.01
+    assert (transcribed_job / payload["output"]).is_file()
+    assert (transcribed_job / payload["record"]).is_file()
+    assert (transcribed_job / payload["report_md"]).is_file()
+
+    state = json.loads(
+        (transcribed_job / "state.json").read_text(encoding="utf-8")
+    )
+    assert state["steps"]["agent"]["status"] == "done"
+    assert state["steps"]["select"]["status"] == "done"
+    assert state["steps"]["produce"]["status"] == "done"
+
+    record = json.loads(
+        (transcribed_job / payload["record"]).read_text(encoding="utf-8")
+    )
+    assert record["agent"]["session_id"] == "fake-session"
+    assert record["selection"]["title"] == "模拟选片"
+
+
+def test_agent_retries_once_after_failed_check(
+    run_cli,
+    partly_silent_video,
+    fake_asr,
+    fake_llm,
+    tmp_path,
+):
+    fake_asr.segments_every = 2.0
+    jobs_dir = tmp_path / "jobs"
+    counter = tmp_path / "agent-counter.txt"
+    command = _fake_command(tmp_path, FAKE_SELECT_THEN_RETRY)
+    env_extra = _env(fake_asr, fake_llm)
+    env_extra["CLIPKIT_TEST_COUNTER"] = str(counter)
+
+    result = run_cli(
+        "agent",
+        partly_silent_video,
+        "--jobs-dir",
+        jobs_dir,
+        "--claude-command",
+        command,
+        "--model",
+        "fake-model",
+        "--json",
+        env_extra=env_extra,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is True
+    assert payload["agent"]["attempts"] == 2
+    assert payload["cost_usd"] >= 0.02
+    assert counter.read_text(encoding="utf-8") == "2"
+    assert payload["selection"]["title"] == "重选版"
+    assert payload["selection"]["start"] == 0
+
+    job_dir = Path(payload["job_dir"])
+    record = json.loads(
+        (job_dir / payload["record"]).read_text(encoding="utf-8")
+    )
+    assert len(record["agent"]["attempts"]) == 2
+    assert record["agent"]["cost_usd"] >= 0.02
+    assert record["agent"]["attempts"][0]["session_id"] == "fake-session-1"
+    assert record["agent"]["attempts"][1]["session_id"] == "fake-session-2"
+    assert (job_dir / record["agent"]["attempts"][0]["logs"]["prompt"]).is_file()
+    assert (job_dir / record["agent"]["attempts"][1]["logs"]["prompt"]).is_file()
+
+    state = json.loads(
+        (job_dir / "state.json").read_text(encoding="utf-8")
+    )
+    assert state["steps"]["agent"]["status"] == "done"
+    assert state["steps"]["agent"]["summary"]["attempts"] == 2
+
+
+def test_agent_fails_when_no_selection(
+    run_cli, transcribed_job, silent_video, fake_asr, fake_llm, tmp_path
+):
+    command = _fake_command(tmp_path, FAKE_NO_SELECT)
+
+    result = run_cli(
+        "agent",
+        silent_video,
+        "--jobs-dir",
+        transcribed_job.parent,
+        "--claude-command",
+        command,
+        "--json",
+        env_extra=_env(fake_asr, fake_llm),
+    )
+
+    assert result.returncode == 1
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert "clipkit select" in payload["error"]
+    assert (transcribed_job / payload["record"]).is_file()

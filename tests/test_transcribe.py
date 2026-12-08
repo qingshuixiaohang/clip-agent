@@ -1,0 +1,139 @@
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+
+def _prepare_audio_job(run_cli, video, tmp_path):
+    jobs_dir = tmp_path / "jobs"
+    run = run_cli("run", video, "--jobs-dir", jobs_dir, "--json")
+    assert run.returncode == 0, run.stderr
+    job_dir = Path(json.loads(run.stdout)["job_dir"])
+    audio = run_cli(
+        "audio",
+        job_dir,
+        "--max-chunk-seconds",
+        "4",
+        "--min-chunk-seconds",
+        "1.5",
+        "--search-window-seconds",
+        "2",
+        "--json",
+    )
+    assert audio.returncode == 0, audio.stderr
+    return job_dir
+
+
+def _transcribe(run_cli, job_dir, fake_asr):
+    return run_cli(
+        "transcribe",
+        job_dir,
+        "--asr-base-url",
+        f"http://127.0.0.1:{fake_asr.server_address[1]}/v1",
+        "--asr-model",
+        "fake-asr",
+        "--asr-price-per-hour-usd",
+        "0.6",
+        "--json",
+    )
+
+
+def test_transcribe_stitches_timestamps_and_records_cost(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+
+    result = _transcribe(run_cli, job_dir, fake_asr)
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["reused"] is False
+    assert payload["chunk_count"] == 3
+    assert payload["segment_count"] == 3
+
+    manifest = json.loads(
+        (job_dir / "artifacts/audio/chunks.json").read_text(encoding="utf-8")
+    )
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert transcript["provider"] == "http"
+    assert transcript["model"] == "fake-asr"
+    assert transcript["language"] == "ja"
+
+    assert len(transcript["segments"]) == 3
+    for chunk, segment in zip(manifest["chunks"], transcript["segments"]):
+        assert segment["start"] == pytest.approx(chunk["start"] + 0.5, abs=1e-6)
+        assert segment["end"] == pytest.approx(chunk["start"] + 1.5, abs=1e-6)
+        assert segment["text"] == f"chunk-{chunk['index']}"
+
+    expected_cost = round(manifest["duration_seconds"] / 3600 * 0.6, 6)
+    assert payload["cost_usd"] == pytest.approx(expected_cost, abs=1e-6)
+
+    state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["steps"]["transcribe"]["status"] == "done"
+    assert state["budget"]["spent_usd"] == pytest.approx(expected_cost, abs=1e-6)
+
+    assert [call["index"] for call in fake_asr.calls] == [0, 1, 2]
+    first = fake_asr.calls[0]
+    assert first["fields"]["model"] == "fake-asr"
+    assert first["fields"]["language"] == "ja"
+    assert first["fields"]["response_format"] == "verbose_json"
+    assert first["bytes"] > 0
+    assert first["filename"] == "chunk_000.wav"
+
+
+def test_transcribe_rerun_uses_cache(run_cli, silent_video, tmp_path, fake_asr):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+
+    first = _transcribe(run_cli, job_dir, fake_asr)
+    assert first.returncode == 0, first.stderr
+
+    transcript_path = job_dir / "artifacts/transcript.json"
+    transcript_mtime = transcript_path.stat().st_mtime_ns
+    calls_before = len(fake_asr.calls)
+
+    time.sleep(1.1)
+    second = _transcribe(run_cli, job_dir, fake_asr)
+
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["reused"] is True
+    assert len(fake_asr.calls) == calls_before
+    assert transcript_path.stat().st_mtime_ns == transcript_mtime
+
+
+def test_transcribe_failure_resumes_without_recalling_cached_chunks(
+    run_cli, silent_video, tmp_path, fake_asr
+):
+    job_dir = _prepare_audio_job(run_cli, silent_video, tmp_path)
+    fake_asr.fail_at = 2
+
+    first = _transcribe(run_cli, job_dir, fake_asr)
+
+    assert first.returncode == 1
+    assert "500" in first.stderr
+    assert [call["index"] for call in fake_asr.calls] == [0, 1]
+
+    asr_dir = job_dir / "artifacts/asr"
+    assert (asr_dir / "chunk_000.json").is_file()
+    assert not (asr_dir / "chunk_001.json").exists()
+    state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["steps"]["transcribe"]["status"] == "failed"
+
+    fake_asr.fail_at = None
+    second = _transcribe(run_cli, job_dir, fake_asr)
+
+    assert second.returncode == 0, second.stderr
+    assert [call["index"] for call in fake_asr.calls] == [0, 1, 1, 2]
+
+    transcript = json.loads(
+        (job_dir / "artifacts/transcript.json").read_text(encoding="utf-8")
+    )
+    assert [segment["text"] for segment in transcript["segments"]] == [
+        "chunk-0",
+        "chunk-1",
+        "chunk-2",
+    ]
+    state = json.loads((job_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["steps"]["transcribe"]["status"] == "done"

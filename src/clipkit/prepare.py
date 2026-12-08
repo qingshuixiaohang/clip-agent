@@ -1,0 +1,66 @@
+from pathlib import Path
+
+from .asr import HttpAsrProvider, transcribe_job
+from .audio import prepare_audio
+from .coarse import coarse_job
+from .errors import ClipkitError
+from .jobs import run_job
+from .llm import ChatProvider
+
+
+def prepare_job(
+    video: Path,
+    jobs_dir: Path,
+    *,
+    asr_provider: HttpAsrProvider,
+    asr_price_per_hour_usd: float = 0.0,
+    language: str = "ja",
+    llm_provider: ChatProvider | None = None,
+    llm_price_per_1m_input_usd: float = 0.0,
+    llm_price_per_1m_output_usd: float = 0.0,
+    coarse: bool = True,
+) -> dict:
+    """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
+    run = run_job(video, jobs_dir)
+    job_dir = Path(run["job_dir"])
+    if run.get("error"):
+        raise ClipkitError(run["error"])
+
+    audio = prepare_audio(job_dir)
+    transcript = transcribe_job(
+        job_dir,
+        asr_provider,
+        language=language,
+        price_per_hour_usd=asr_price_per_hour_usd,
+    )
+    coarse_result = None
+    if coarse and llm_provider is not None:
+        coarse_result = coarse_job(
+            job_dir,
+            llm_provider,
+            price_per_1m_input_usd=llm_price_per_1m_input_usd,
+            price_per_1m_output_usd=llm_price_per_1m_output_usd,
+        )
+    return {
+        "ok": True,
+        "job_id": run.get("job_id"),
+        "job_dir": str(job_dir),
+        "probe": run.get("video"),
+        "audio": {
+            "chunk_count": audio.get("chunk_count"),
+            "duration_seconds": audio.get("duration_seconds"),
+            "reused": audio.get("reused"),
+        },
+        "transcript": {
+            "segment_count": transcript.get("segment_count"),
+            "cost_usd": transcript.get("cost_usd"),
+            "reused": transcript.get("reused"),
+        },
+        "coarse": None
+        if coarse_result is None
+        else {
+            "candidate_count": coarse_result.get("candidate_count"),
+            "cost_usd": coarse_result.get("cost_usd"),
+            "reused": coarse_result.get("reused"),
+        },
+    }
