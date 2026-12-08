@@ -47,7 +47,7 @@
         <div class="submit-row">
           <div class="count-field">
             <label for="count">指定成片数</label>
-            <input id="count" type="number" required min="1" max="1" value="1">
+            <input id="count" type="number" required min="1" max="10" step="1" value="3">
           </div>
           <button id="start" class="primary" type="submit" disabled>一键剪</button>
         </div>
@@ -63,13 +63,10 @@
     <section class="panel results" aria-labelledby="results-heading">
       <header class="panel-heading">
         <div><p class="kicker">OUTPUT</p><h2 id="results-heading">成片</h2></div>
-        <span id="delivery-count" class="counter" aria-label="交付条数">0 / 1</span>
+        <span id="delivery-count" class="counter" aria-label="交付条数">0 / 3</span>
       </header>
       <p id="result-message" class="panel-foot" role="status">暂无成片。</p>
-      <div id="result" class="result-item" hidden>
-        <div><p id="clip-title" class="clip-title"></p><small id="clip-detail"></small></div>
-        <a id="download" class="download">保存 MP4</a>
-      </div>
+      <ul id="result" class="clip-list" aria-label="已交付成片" hidden></ul>
     </section>
 
     <section class="panel editor-space" aria-labelledby="editor-heading">

@@ -111,6 +111,24 @@ def test_one_click_delivers_one_playable_mp4_from_the_fixture_link(tmp_path, ffm
     assert float(info["format"]["duration"]) == pytest.approx(12.0, abs=0.10)
 
 
+def test_page_defaults_to_three_and_run_entry_accepts_only_one_to_ten(tmp_path, ffmpeg_available):
+    from clipkit.workbench_fixtures import FIXTURE_LINK, fixture_workbench
+
+    runs_dir = tmp_path / "runs"
+    with running(fixture_workbench(runs_dir)) as port:
+        for count in (0, -1, 11, 1.5, 3.0, True, "5", None):
+            status, _, body = start(port, FIXTURE_LINK, count)
+            assert status == 400, (count, body)
+        assert current(port) is None and not runs_dir.exists()
+
+        status, _, body = start(port, FIXTURE_LINK, 10)
+        assert status == 202, body
+        assert json.loads(body)["run"]["count"] == 10
+
+        _, _, page = request(port, "GET", "/")
+        assert b'<input id="count" type="number" required min="1" max="10" step="1" value="3">' in page
+
+
 def test_player_can_seek_with_byte_ranges(tmp_path, ffmpeg_available):
     from clipkit.workbench_fixtures import FIXTURE_LINK, fixture_workbench
 
@@ -159,8 +177,6 @@ def test_only_the_local_page_and_supported_fixture_can_start_a_run(tmp_path):
         assert request(port, "POST", "/api/run", body=body)[0] == 415
         assert start(port, "file:///outside.mp4")[0] == 400
         assert start(port, "https://www.bilibili.com/video/BV1CL4P1K7iT/?p=2")[0] == 400
-        assert start(port, FIXTURE_LINK, True)[0] == 400
-        assert start(port, FIXTURE_LINK, 2)[0] == 400
         assert request(port, "GET", "/media/%2e%2e/source.mp4")[0] == 404
         assert request(port, "GET", f"/media/{'0' * 32}/{'0' * 32}.mp4")[0] == 404
         assert current(port) is None
@@ -277,7 +293,7 @@ def test_processing_survives_a_closed_connection_and_hides_provider_errors(tmp_p
         assert private not in body and "Traceback" not in body and "chunk_" not in body
 
 
-def test_agent_can_record_that_there_is_nothing_to_clip(tmp_path, ffmpeg_available):
+def test_agent_with_no_usable_workbench_moments_leaves_the_request_incomplete(tmp_path, ffmpeg_available):
     from clipkit.selection import reject_moment
     from clipkit.workbench import Workbench
     from clipkit.workbench_fixtures import FIXTURE_LINK, FixtureAsr, FixtureChat, FixtureSource
@@ -290,7 +306,7 @@ def test_agent_can_record_that_there_is_nothing_to_clip(tmp_path, ffmpeg_availab
     with running(workbench) as port:
         assert start(port, FIXTURE_LINK)[0] == 202
         run = finished(port)
-        assert run["status"] == "no_clip" and run["delivered"] == 0 and not run["clips"]
+        assert run["status"] == "incomplete" and run["delivered"] == 0 and not run["clips"]
         stages = {stage["id"]: stage["status"] for stage in run["stages"]}
         assert stages["select"] == "done" and stages["translate"] == "pending"
-        assert "整场不剪" in run["message"]
+        assert "没有更多" in run["message"] and "整场不剪" not in run["message"]

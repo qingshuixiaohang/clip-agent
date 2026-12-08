@@ -4,7 +4,7 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .errors import ClipkitError
+from .errors import BudgetExceeded, ClipkitError
 
 
 def read_json(path: Path) -> dict:
@@ -72,11 +72,11 @@ def budget_gate(state: dict, spent_usd: float, note: str = "下一步") -> None:
         os.environ.get("CLIPKIT_ALLOW_OVER_80") == "1"
     )
     if spent_usd >= limit:
-        raise ClipkitError(
+        raise BudgetExceeded(
             f"预算 ${limit:.2f} 已用完（已花 ${spent_usd:.2f}），停止{note}"
         )
     if spent_usd >= limit * 0.8 and not approved:
-        raise ClipkitError(
+        raise BudgetExceeded(
             f"花费 ${spent_usd:.2f} 已达到预算的 80%（上限 ${limit:.2f}），"
             f"已暂停{note}。确认后运行 "
             "`clipkit budget <任务> --approve-over-80`，"

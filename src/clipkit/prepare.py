@@ -22,6 +22,7 @@ def prepare_job(
     asr_workers: int = DEFAULT_ASR_WORKERS,
     coarse_workers: int = DEFAULT_COARSE_WORKERS,
     coarse: bool = True,
+    coarse_top: int | None = 15,
     on_stage: Callable[[str], None] | None = None,
 ) -> dict:
     """建任务、抽音频、转写、粗筛，给选片 Agent 准备好材料。"""
@@ -51,6 +52,7 @@ def prepare_job(
         coarse_result = coarse_job(
             job_dir,
             llm_provider,
+            top=coarse_top,
             price_per_1m_input_usd=llm_price_per_1m_input_usd,
             price_per_1m_output_usd=llm_price_per_1m_output_usd,
             workers=coarse_workers,

@@ -108,8 +108,16 @@ form .error { margin-top: .45rem; font-size: .8rem; }
 .stages li[data-status="failed"] { color: var(--danger); }
 .stages li:not([data-status="pending"])::before { background: currentColor; }
 .counter { font-size: .83rem; }
-.result-item { margin-top: .22rem; }
+.clip-list { list-style: none; margin: 0; padding: 0; }
+.result-item { border-top: 1px solid var(--line); padding-block: .48rem; }
+.result-item:first-child { border-top: 0; }
 .clip-title { font-weight: 680; overflow-wrap: anywhere; }
+.clip-preview {
+  display: block; padding: 0; min-height: 0; border: 0;
+  background: transparent; white-space: normal; text-align: start;
+}
+.clip-preview[aria-pressed="true"] { color: var(--accent); }
+.clip-preview:hover { text-decoration: underline; }
 .download { display: inline-grid; place-items: center; text-decoration: none; color: var(--accent); font-size: .86rem; }
 
 @media (max-width: 850px) {

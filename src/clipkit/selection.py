@@ -26,6 +26,7 @@ def select_moment(
     reason: str,
     evidence: list[str],
     candidate_id: str | None = None,
+    core_seconds: float | None = None,
     confidence: float = 0.7,
     min_seconds: float = 10.0,
     max_seconds: float = 0.0,
@@ -77,6 +78,9 @@ def select_moment(
         raise ClipkitError("这个时间段里没有任何字幕，换一个位置")
 
     start, end, adjusted = _snap_boundaries(lines, start, end, duration)
+    if core_seconds is not None and not start <= core_seconds < end:
+        raise ClipkitError("核心时刻必须位于成片范围内")
+    core = {} if core_seconds is None else {"core_seconds": float(core_seconds)}
     length = end - start
     if length < min_seconds:
         raise ClipkitError(
@@ -121,6 +125,7 @@ def select_moment(
             "min_seconds": float(min_seconds),
             "max_seconds": float(max_seconds),
             "long_reason": long_reason.strip(),
+            **core,
         }
     )
     selection_path = job_dir / SELECTION_PATH
@@ -150,6 +155,7 @@ def select_moment(
         "candidate": candidate,
         "line_count": len(lines),
         "created_at": now(),
+        **core,
     }
     write_json(selection_path, selection)
     state.setdefault("steps", {})["select"] = {
@@ -303,6 +309,7 @@ def _result(job_dir: Path, job: dict, selection: dict, reused: bool) -> dict:
         "title": selection.get("title"),
         "reason": selection.get("reason"),
         "confidence": selection.get("confidence"),
+        **({"core_seconds": selection["core_seconds"]} if "core_seconds" in selection else {}),
         "evidence": selection.get("evidence", []),
         "candidate_id": selection.get("candidate_id"),
     }
